@@ -29,7 +29,7 @@ jobs:
       matrix:
         include:
           # linux.procio needs framework 2.26 and is skipped by older ones
-          - { volatility: "2.11.0", python: "3.9", plugins: "linux.netflow" }
+          - { volatility: "2.11.0", python: "3.11", plugins: "linux.netflow" }
           - { volatility: "2.26.0", python: "3.11", plugins: "linux.netflow linux.procio" }
           - { volatility: "2.28.2", python: "3.12", plugins: "linux.netflow linux.procio" }
     steps:
