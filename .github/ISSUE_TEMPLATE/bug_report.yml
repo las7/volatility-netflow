@@ -1,0 +1,50 @@
+name: Bug report
+description: Wrong, missing or surprising output, or a crash
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Do not attach memory images or full output: they contain the addresses,
+        processes and often the data of the machine they came from. Trim the
+        output to the rows that matter.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What the plugin showed, and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      placeholder: vol -f memory.lime -p plugin linux.netflow --scan
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output (with -vv, trimmed)
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Volatility 3 (the first line vol prints) and the plugin's _version
+      placeholder: Volatility 3 Framework 2.28.2, linux.netflow 4.10.0
+    validations:
+      required: true
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel and architecture
+      description: From linux.banners
+      placeholder: 6.8.0-147-generic, x86_64, Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: acquisition
+    attributes:
+      label: How the image was taken, and where the symbol file came from
+      placeholder: AVML on a running machine; ISF from the distribution's debug symbols

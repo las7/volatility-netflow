@@ -1,0 +1,11 @@
+# Same lint and format settings as the Volatility 3 project.
+[tool.ruff]
+line-length = 88
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["F", "E", "W", "G", "PIE", "UP"]
+ignore = ["E501"]
+
+[tool.black]
+line-length = 88

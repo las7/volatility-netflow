@@ -1,0 +1,16 @@
+name: Feature request
+description: A question about network activity the plugins cannot answer yet
+labels: [enhancement]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: The question you want answered
+      description: For example, "which process sent this UDP traffic".
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where the kernel keeps the answer
+      description: Structures, members or kernel versions, if you know them.

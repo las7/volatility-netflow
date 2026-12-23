@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/las7/volatility-netflow/security/advisories/new
+    about: Report a crash, hang or wrong output caused by a crafted image privately.
