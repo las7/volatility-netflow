@@ -209,9 +209,7 @@ class ProcIO(plugins.PluginInterface):
         unread_io: List[int] = []
         unknown_parent: List[int] = []
         vmlinux = self.context.modules[self.config["kernel"]]
-        boot_ns = netflow.KernelClock(
-            self.context, self.config["kernel"], ticks=False
-        ).boot_wall_ns
+        boot_ns = netflow.KernelClock(self.context, vmlinux, ticks=False).boot_wall_ns
         processes, whole = netflow.list_processes(vmlinux)
         off_the_list = netflow.processes_off_the_list(self, processes)
         if netflow.zombie_state(vmlinux) is None:

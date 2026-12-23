@@ -81,7 +81,7 @@ from volatility3.plugins import timeliner
 
 vollog = logging.getLogger(__name__)
 
-#: The first framework release with everything the plugins use (2.11:
+#: The first framework release with everything linux.netflow uses (2.11:
 #: constants.architectures)
 REQUIRED_FRAMEWORK = (2, 11, 0)
 
@@ -233,8 +233,10 @@ def walk_list(head, symbol_type: str, member: str) -> Tuple[list, bool]:
 # files, "<I" for the I-th file waiting in a message at a Unix socket
 # ("7:3" is slot 3 of the ring at descriptor 7, "r0:2" slot 2 of registered
 # ring 0, "5<1:0" slot 0 of a ring that waits, second, at descriptor 5);
-# "R~" for a request waiting in the ring at R, "~T" for thread T waiting in
-# a system call (see NetFlow._credit_waiters)
+# "R~" for a request waiting in the ring at R, "aio~" for a Linux AIO
+# request of the process, "~T" for thread T waiting in a system call or (an
+# io_uring worker) running a request, "~T?" for a thread whose kernel stack
+# holds the socket (see NetFlow._credit_waiters and _credit_threads)
 Owner = Tuple[int, str, Union[int, str]]
 # what a process holds: (place, sock address), and each ring as (place "R~",
 # ring context)
@@ -244,8 +246,9 @@ SlabRule = Tuple[int, Tuple[int, ...], int]
 
 
 def owner_order(owner: Owner) -> Tuple[int, str, List[Tuple[str, int]]]:
-    """Owners by process, then place: descriptors by number, what each holds
-    in turn after it, then registered rings by number, then waiting threads."""
+    """Owners by process, then place: "mem" and "aio~" (no number) first,
+    then descriptors by number, what each holds in turn after it, then
+    registered rings by number, then waiting threads."""
     pid, comm, place = owner
     steps = re.findall(r"([r:<~]?)(\d+)", str(place))
     return pid, comm, [(mark, int(number)) for mark, number in steps]
@@ -439,9 +442,7 @@ def process_start(process, boot_ns: Optional[int]) -> Optional[datetime.datetime
         return None
     for name in ("start_boottime", "real_start_time"):
         if process.has_member(name):
-            since = process.member(name)
-            ns = _timespec_ns(since) if hasattr(since, "tv_sec") else int(since)
-            return _ns_datetime(boot_ns + ns)
+            return _ns_datetime(boot_ns + _kernel_ns(process.member(name)))
     return None
 
 
@@ -451,9 +452,13 @@ def pid_list(pids: Iterable[int]) -> str:
     return ", ".join(map(str, pids[:10])) + (", ..." if len(pids) > 10 else "")
 
 
-def _timespec_ns(timespec) -> int:
-    """A ``struct timespec`` (or timespec64) in nanoseconds."""
-    return int(timespec.tv_sec) * NS_PER_S + int(timespec.tv_nsec)
+def _kernel_ns(value) -> int:
+    """A kernel time in nanoseconds: a ``struct timespec`` (or timespec64),
+    a ktime_t (a plain s64 since 4.10, a union { s64 tv64; } before) or a
+    count."""
+    if hasattr(value, "tv_sec"):
+        return int(value.tv_sec) * NS_PER_S + int(value.tv_nsec)
+    return int(value.tv64) if hasattr(value, "tv64") else int(value)
 
 
 def _symbol_size(vmlinux, name: str) -> Optional[int]:
@@ -464,12 +469,6 @@ def _symbol_size(vmlinux, name: str) -> Optional[int]:
         return vmlinux.get_symbol(name).type.size
     except READ_ERRORS:
         return None
-
-
-#: SyncookiesRecv, connections accepted from a SYN cookie: its place among
-#: the kernel's counters (include/uapi/linux/snmp.h; /proc/net/netstat prints
-#: them in that order, so it does not change)
-LINUX_MIB_SYNCOOKIESRECV = 2
 
 
 def _per_cpu_bases(context, vmlinux, byteorder: str) -> Optional[List[Optional[int]]]:
@@ -505,23 +504,25 @@ def tick_nsec(hz: int) -> int:
     return (NS_PER_S + hz // 2) // hz
 
 
-def _secret_size(
+def _read_secret(
+    context,
     vmlinux,
     name: str,
     kernel_version: Optional[Tuple[int, int]],
     siphash: int,
     older: int,
-) -> Optional[int]:
-    """Size of one of the kernel's hash secrets: SipHash keys from 4.11, an
-    older hash's before (net/core/secure_seq.c and syncookies.c changed
-    together).  Taken from the symbol file where it records one of the two
-    sizes, else from the kernel version; None if neither says."""
+) -> Optional[bytes]:
+    """One of the kernel's hash secrets: SipHash keys from 4.11, an older
+    hash's before (net/core/secure_seq.c and syncookies.c changed together).
+    Its size is taken from the symbol file where it records one of the two,
+    else from the kernel version; None if neither says, or as for
+    _read_symbol."""
     size = _symbol_size(vmlinux, name)
-    if size in (siphash, older):
-        return size
-    if kernel_version is None:
-        return None
-    return siphash if kernel_version >= (4, 11) else older
+    if size not in (siphash, older):
+        size = None
+        if kernel_version is not None:
+            size = siphash if kernel_version >= (4, 11) else older
+    return _read_symbol(context, vmlinux, name, size)
 
 
 def _read_symbol_int(
@@ -774,14 +775,12 @@ class KernelClock:
     def __init__(
         self,
         context: interfaces.context.ContextInterface,
-        vmlinux_module_name: str,
+        vmlinux,
         byteorder: str = "little",
         ticks: bool = True,
     ) -> None:
         """Reads the clocks; with ``ticks`` False, the wall clock alone (no
         tick count or rate, and no warnings: what linux.procio needs)."""
-        vmlinux = context.modules[vmlinux_module_name]
-        self._byteorder = byteorder
         self.jiffies_64: Optional[int] = None
         self.wall_ns: Optional[int] = None
         self.mono_ns: Optional[int] = None
@@ -836,7 +835,7 @@ class KernelClock:
         if jiffies is None:
             jiffies = _read_symbol_int(context, vmlinux, "jiffies", 8, byteorder)
         self.jiffies_64 = jiffies
-        self.hz = self._infer_hz(vmlinux, context)
+        self.hz = self._infer_hz(vmlinux, context, byteorder)
         self.tcp_offset_ns = self.offs_real_ns
         self.apply_cpu_tick_records(
             self._cpu_tick_records(vmlinux, context, self.per_cpu_bases),
@@ -931,21 +930,21 @@ class KernelClock:
         frac_ns = int(read_base.xtime_nsec) >> int(read_base.shift)
         self.wall_ns = int(timekeeper.xtime_sec) * NS_PER_S + frac_ns
         if mono_name:
-            self.mono_ns = self._ktime(getattr(read_base, mono_name)) + frac_ns
+            self.mono_ns = _kernel_ns(getattr(read_base, mono_name)) + frac_ns
         else:
             # wall_to_monotonic is minus the wall-clock time of boot
-            self.mono_ns = self.wall_ns + _timespec_ns(timekeeper.wall_to_monotonic)
-        self.offs_real_ns = self._ktime(timekeeper.offs_real)
+            self.mono_ns = self.wall_ns + _kernel_ns(timekeeper.wall_to_monotonic)
+        self.offs_real_ns = _kernel_ns(timekeeper.offs_real)
 
     def _set_from_timespecs(self, xtime, wall_to_monotonic) -> None:
         """Wall clock as a timespec plus the (negative) offset to monotonic."""
-        self.wall_ns = _timespec_ns(xtime)
-        to_mono = _timespec_ns(wall_to_monotonic)
+        self.wall_ns = _kernel_ns(xtime)
+        to_mono = _kernel_ns(wall_to_monotonic)
         self.mono_ns = self.wall_ns + to_mono
         self.offs_real_ns = -to_mono
 
-    @classmethod
-    def _read_suspended(cls, vmlinux, timekeeper) -> Optional[int]:
+    @staticmethod
+    def _read_suspended(vmlinux, timekeeper) -> Optional[int]:
         """Total time the machine has spent suspended since it started.
 
         The kernel keeps it as the difference between the clock that counts
@@ -955,11 +954,11 @@ class KernelClock:
         """
         try:
             if timekeeper is not None and timekeeper.has_member("offs_boot"):
-                value = cls._ktime(timekeeper.offs_boot)
+                value = _kernel_ns(timekeeper.offs_boot)
             elif timekeeper is not None and timekeeper.has_member("total_sleep_time"):
-                value = _timespec_ns(timekeeper.total_sleep_time)
+                value = _kernel_ns(timekeeper.total_sleep_time)
             elif vmlinux.has_symbol("total_sleep_time"):
-                value = _timespec_ns(vmlinux.object_from_symbol("total_sleep_time"))
+                value = _kernel_ns(vmlinux.object_from_symbol("total_sleep_time"))
             else:
                 return None
         except (exceptions.VolatilityException, AttributeError, TypeError):
@@ -975,13 +974,6 @@ class KernelClock:
             return None
         match = re.match(rb"Linux version (\d+)\.(\d+)", banner)
         return (int(match.group(1)), int(match.group(2))) if match else None
-
-    @staticmethod
-    def _ktime(value) -> int:
-        # ktime_t is a plain s64 since 4.10 and a union { s64 tv64; } before
-        if hasattr(value, "tv64"):
-            return int(value.tv64)
-        return int(value)
 
     @classmethod
     def fit_hz(cls, jiffies_64: int, mono_ns: int) -> Tuple[int, float]:
@@ -1000,7 +992,7 @@ class KernelClock:
         best = min(cls.HZ_CANDIDATES, key=miss)  # (the first of equals)
         return best, miss(best)
 
-    def _infer_hz(self, vmlinux, context) -> Optional[int]:
+    def _infer_hz(self, vmlinux, context, byteorder: str) -> Optional[int]:
         """HZ is a build option that is stored nowhere: work it out."""
         best = None
         if self.jiffies_64 is not None and self.mono_ns is not None:
@@ -1015,9 +1007,7 @@ class KernelClock:
                 )
         # Cross-check with tick_nsec (nanoseconds per tick) where it exists.
         size = vmlinux.get_type("pointer").size
-        recorded = (
-            _read_symbol_int(context, vmlinux, "tick_nsec", size, self._byteorder) or 0
-        )
+        recorded = _read_symbol_int(context, vmlinux, "tick_nsec", size, byteorder) or 0
         if recorded:
             from_tick = min(
                 self.HZ_CANDIDATES, key=lambda hz: abs(tick_nsec(hz) - recorded)
@@ -1380,7 +1370,7 @@ class KernelClock:
                 else:
                     idle = False
                 ticks = int(record.last_jiffies)
-                entered = self._ktime(record.idle_entrytime)
+                entered = _kernel_ns(record.idle_entrytime)
                 if ticks and entered > 0:
                     records.append((ticks, entered, idle))
         except READ_ERRORS as error:
@@ -2012,10 +2002,9 @@ class IsnClock:
         cls, context, vmlinux, byteorder: str, kernel_version: Optional[Tuple[int, int]]
     ) -> Optional["IsnClock"]:
         """Reads the secret; None where it is missing or was never drawn."""
-        if byteorder != "little" or not vmlinux.has_symbol("net_secret"):
+        if byteorder != "little":
             return None
-        size = _secret_size(vmlinux, "net_secret", kernel_version, 16, 64)
-        secret = _read_symbol(context, vmlinux, "net_secret", size)
+        secret = _read_secret(context, vmlinux, "net_secret", kernel_version, 16, 64)
         if secret is None or not any(secret):
             return None  # drawn at the first connection; there has been none
         return cls(secret)
@@ -2087,6 +2076,12 @@ def sha1_transform(state: Iterable[int], block: bytes) -> List[int]:
             d,
         )
     return [(old + new) & mask for old, new in zip(start, (a, b, c, d, e))]
+
+
+#: SyncookiesRecv, connections accepted from a SYN cookie: its place among
+#: the kernel's counters (include/uapi/linux/snmp.h; /proc/net/netstat prints
+#: them in that order, so it does not change)
+LINUX_MIB_SYNCOOKIESRECV = 2
 
 
 class SynCookies:
@@ -2176,8 +2171,7 @@ class SynCookies:
             (AF_INET6, "syncookie6_secret"),
         ):
             # two SipHash keys, or two SHA-1 blocks
-            size = _secret_size(vmlinux, name, kernel_version, 32, 136)
-            secret = _read_symbol(context, vmlinux, name, size)
+            secret = _read_secret(context, vmlinux, name, kernel_version, 32, 136)
             if secret is None and vmlinux.has_symbol("syncookie_secret"):
                 unknown.add(family)  # (SYN cookies are built in where IPv4's is)
             secrets.append(secret if secret and any(secret) else None)
@@ -2475,11 +2469,18 @@ class PointerReader:
         self._pointer_size = vmlinux.get_type("pointer").size
         self._byteorder, self._mask, self._read = byteorder, mask, read
 
-    def _struct(self, type_name: str, fields: Dict[str, Tuple]) -> "StructReader":
-        """A reader of these members of a kernel structure, pointers masked."""
-        return StructReader(
+    def _struct(
+        self, type_name: str, fields: Dict[str, Tuple], lacking: str = ""
+    ) -> "StructReader":
+        """A reader of these members of a kernel structure, pointers masked.
+        Given ``lacking``, raises SymbolError saying it unless the kernel has
+        every member."""
+        reader = StructReader(
             *self._kernel, type_name, fields, self._byteorder, self._mask
         )
+        if lacking and not all(map(reader.has, fields)):
+            raise exceptions.SymbolError(type_name, "", lacking)
+        return reader
 
     def _offset(self, type_name: str, member: Union[str, Tuple[str, ...]]) -> int:
         """member_offset in this kernel."""
@@ -2663,7 +2664,7 @@ class UnixQueues(PointerReader):
         """Where the kernel's symbols lack the types of its messages,
         ``missing`` says why, and a Unix socket's files are not known."""
         super().__init__(context, vmlinux, byteorder, mask, read)
-        # (sock_common's members, which every kernel has)
+        # (members every kernel has, so not checked)
         self._sock = self._struct(
             "sock",
             {
@@ -2677,10 +2678,8 @@ class UnixQueues(PointerReader):
         try:
             self._head = self._offset("sock", "sk_receive_queue")
             self._skb = self._struct(
-                "sk_buff", {"next": ("next", "p"), "sk": ("sk", "p")}
+                "sk_buff", {"next": ("next", "p"), "sk": ("sk", "p")}, "no next or sk"
             )
-            if not (self._skb.has("next") and self._skb.has("sk")):
-                raise exceptions.SymbolError("sk_buff", "", "no next or sk")
             self._files = self._offset("sk_buff", "cb") + self._offset(
                 "unix_skb_parms", "fp"
             )
@@ -2792,11 +2791,8 @@ class SocketMappings(PointerReader):
                     "right": ("shared.rb.rb_right", "p"),
                     "mm": ("vm_mm", "p"),
                 },
+                "no rb_left or vm_mm",
             )
-            if not all(self._vma.has(alias) for alias in ("left", "right", "mm")):
-                raise exceptions.SymbolError(
-                    "vm_area_struct", "", "no rb_left or vm_mm"
-                )
         except exceptions.SymbolError as error:
             self.missing = error
         else:
@@ -2894,9 +2890,8 @@ class SocketWaiters(PointerReader):
                     "private": ("private", "p"),
                     "next": (("entry.next", "task_list.next"), "p"),
                 },
+                "no func, private or entry",
             )
-            if not all(self._entry.has(alias) for alias in ("func", "private", "next")):
-                raise exceptions.SymbolError(entry, "", "no func, private or entry")
             kinds = set(self._kinds.values())
             for kind, request, file, ctx in (
                 ("ring", "io_kiocb", "file", "ctx"),
@@ -2904,20 +2899,18 @@ class SocketWaiters(PointerReader):
             ):
                 if kind in kinds:
                     self._requests[kind] = self._struct(
-                        request, {"file": (file, "p"), "ctx": (ctx, "p")}
+                        request,
+                        {"file": (file, "p"), "ctx": (ctx, "p")},
+                        "no file or ctx",
                     )
-                    if not all(map(self._requests[kind].has, ("file", "ctx"))):
-                        raise exceptions.SymbolError(request, "", "no file or ctx")
             if self._requests:
                 self._private_data = self._offset("file", "private_data")
             if "aio" in kinds:
                 self._aio_wait = self._offset("aio_kiocb", "poll.wait")
             if "poll" in kinds:
                 self._poll = self._struct(
-                    "poll_wqueues", {"task": ("polling_task", "p")}
+                    "poll_wqueues", {"task": ("polling_task", "p")}, "no polling_task"
                 )
-                if not self._poll.has("task"):
-                    raise exceptions.SymbolError("poll_wqueues", "", "no polling_task")
         except exceptions.SymbolError as error:
             self.missing = error
 
@@ -2986,12 +2979,12 @@ class AioContexts(PointerReader):
         kernel without AIO)."""
         super().__init__(context, vmlinux, byteorder, mask, read)
         self._steps = [
-            self._struct(name, {"to": (member, "p")})
+            self._struct(name, {"to": (member, "p")}, "no ioctx_table")
             for name, member in (("task_struct", "mm"), ("mm_struct", "ioctx_table"))
         ]
-        self._table = self._struct("kioctx_table", {"nr": ("nr", "u")})
-        if not (all(step.has("to") for step in self._steps) and self._table.has("nr")):
-            raise exceptions.SymbolError("mm_struct", "", "no ioctx_table")
+        self._table = self._struct(
+            "kioctx_table", {"nr": ("nr", "u")}, "no ioctx_table"
+        )
         self._slots = self._offset("kioctx_table", "table")
 
     def of(self, task: int) -> Tuple[List[int], bool]:
@@ -3276,7 +3269,7 @@ class SockDecoder:
 
     @staticmethod
     def _older_ipv6(
-        common: Optional[StructReader], older: Optional[StructReader]
+        common: StructReader, older: Optional[StructReader]
     ) -> Optional[StructReader]:
         """``older`` where the IPv6 addresses are in it and not in sock_common."""
         if older is None or common.has("v6_daddr"):
@@ -3491,7 +3484,7 @@ class SockDecoder:
         NetFlow._walk_request_queues).  Its operations, which it does hold,
         must then be a request's.
         """
-        if self.state_offset is None or len(data) <= self.state_offset:
+        if len(data) <= self.state_offset:
             return None
         state = given["state"] if given else data[self.state_offset]
         if state not in TCP_STATES:
@@ -3745,7 +3738,7 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
     def _setup_clocks(self) -> None:
         """The kernel's clocks and the secrets behind sequence numbers: what
         dating needs, and finding does not."""
-        self._clock = KernelClock(self.context, self.config["kernel"], self._byteorder)
+        self._clock = KernelClock(self.context, self._vmlinux, self._byteorder)
         self._isn = IsnClock.from_kernel(
             self.context, self._vmlinux, self._byteorder, self._clock.kernel_version
         )
@@ -4137,9 +4130,9 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
         threads, or in an io_uring ring it has open or has registered (see
         ``Owner``).
         Processes that share one table (CLONE_FILES) all hold its sockets;
-        the table is read once.  Also notes, for _credit_waiters, who holds
-        each ring (``_ring_holders``, by ring context, at ``R~``) and whose
-        each thread is (``_threads``).
+        the table is read once.  Also notes, for _credit_waiters and
+        _credit_threads, who holds each ring (``_ring_holders``, by ring
+        context, at ``R~``) and whose each thread is (``_threads``).
         """
         owners: Dict[int, List[Owner]] = collections.defaultdict(list)
         self._ring_holders = collections.defaultdict(list)
@@ -4209,8 +4202,8 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
         return self._vmlinux.get_absolute_symbol_address("io_uring_fops"), rings
 
     def _pointer_reader(self, reader_class):
-        """A reader of kernel structures through pointers (RingFiles,
-        UnixQueues, SocketMappings) for this kernel."""
+        """A reader of kernel structures through pointers (a PointerReader
+        subclass) for this kernel."""
         return reader_class(
             self.context,
             self._vmlinux,
@@ -4599,8 +4592,9 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
         """Finds socket objects anywhere in physical memory.
 
         Every TCP socket, TIME_WAIT entry and request stores the address of
-        ``tcp_prot`` (or ``tcpv6_prot``) in ``skc_prot``, and full sockets
-        store it again in ``sk_prot_creator``.  Neither is cleared on free.
+        its protocol (``tcp_prot``, ``tcpv6_prot`` or a replacement of one:
+        _tcp_protos) in ``skc_prot``, and full sockets store it again in
+        ``sk_prot_creator``.  Neither is cleared on free.
         """
         if not (self._kernel_layer.dependencies and self._tcp_protos):
             return
@@ -4618,7 +4612,9 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
             PointerScanner(needles, self._byteorder),
             progress_callback=self._progress_callback,
         ):
-            for offset in offsets:  # (both essential)
+            # (skc_prot is all a TIME_WAIT entry or request has; a full
+            # socket's can have been swapped, its sk_prot_creator not)
+            for offset in offsets:
                 base = hit - offset
                 if base < 0 or base % self._pointer_size or base in tried:
                     continue
@@ -4893,7 +4889,7 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
             smc = self._norm((flow.values.get("user_data") or 0) & ~7)  # (flag bits)
             if flow.owners or smc not in self._held_socks:
                 continue
-            start, end = self._decoder.tcp.span("family")
+            start, end = self._tcp.span("family")
             family = self._read_virtual(smc + start, end - start)
             if family is not None and self._int(family) == AF_SMC:
                 flow.owners = sorted(set(self._held_socks[smc]), key=owner_order)
@@ -4947,10 +4943,11 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
     def _address_space_holders(self) -> Dict[int, List[Tuple[int, str]]]:
         """``{mm_struct address: [(pid, process name), ...]}``: the
         processes whose memory each address space is (more than one where a
-        process was made with CLONE_VM but not CLONE_THREAD).  Not a kernel
-        thread's: one that borrows a process's address space holds none."""
+        process was made with CLONE_VM but not CLONE_THREAD), the processes
+        off the task list too.  Not a kernel thread's: one that borrows a
+        process's address space holds none."""
         holders: Dict[int, List[Tuple[int, str]]] = collections.defaultdict(list)
-        for task in list_processes(self._vmlinux)[0]:
+        for task in list_processes(self._vmlinux)[0] + list(self.off_the_list):
             if task.mm and not task.is_kernel_thread:
                 holders[self._norm(int(task.mm))].append(
                     (int(task.tgid), utility.array_to_string(task.comm))
@@ -5014,8 +5011,7 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
                 return self._aio  # (none known: those sockets are reported as not read)
             for task, (pid, comm, _thread) in self._threads.items():
                 for ctx in reader.of(task)[0]:
-                    if (pid, comm, "aio~") not in self._aio[ctx]:
-                        self._aio[ctx].append((pid, comm, "aio~"))
+                    self._aio[ctx].append((pid, comm, "aio~"))
         return self._aio
 
     @staticmethod
@@ -5245,9 +5241,9 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
         return flow.kind, self._tcp_protos.get(creator, flow.family)
 
     def _check_slab_rules(self, flows: List[Flow]) -> None:
-        """The grid rule must hold for every object the kernel's own tables
-        lead to.  If it does not (an allocator variant not understood), it is
-        dropped rather than trusted."""
+        """The grid rule must hold for the objects the kernel's own tables
+        lead to, all but one in twenty.  If it does not (an allocator variant
+        not understood), it is dropped rather than trusted."""
         by_cache: Dict[Tuple[str, int], List[Flow]] = collections.defaultdict(list)
         for flow in flows:
             by_cache[self._cache(flow)].append(flow)
@@ -5981,12 +5977,12 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
             at = LINUX_MIB_SYNCOOKIESRECV * size
             mask = (1 << (8 * size)) - 1
             words = [
-                self._read_virtual((pointer + base + at) & mask, size)
+                self._word_at((pointer + base + at) & mask)
                 for pointer in pointers
                 for base in bases
             ]
             if pointers and all(pointers) and None not in words:
-                count = sum(map(self._int, words))
+                count = sum(words)
         self._cookie_counts[net_pointer] = count
         return count
 
@@ -6106,8 +6102,8 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
         self, flows: Iterable[Flow]
     ) -> Tuple[List[Reading], List[Reading]]:
         """The opening from the sequence number set against the handshake
-        (or an attempt of one), for every socket whose record is that
-        (see _opened).
+        (or an attempt of one), for every socket whose record is that and
+        whose window rules out a whole period (Reading.anchored; see _opened).
 
         Returns ``(off, agreeing)``: those whose opening lies longer before
         the record than its window allows (the ones _opened gives no time
@@ -6284,8 +6280,7 @@ class NetFlow(plugins.PluginInterface, timeliner.TimeLinerInterface):
         repeats of the SYN (the SYN and the ACK).  An accepting socket that
         sent a byte has sent one segment apart from repeats.
         """
-        write_seq, snd_una = values.get("write_seq"), values.get("snd_una")
-        if write_seq is None or write_seq != snd_una:
+        if sequence_gap(values, "write_seq", "snd_una") != 0:
             return False
         acked = values.get("bytes_acked")
         if acked == 0:

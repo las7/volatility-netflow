@@ -80,6 +80,8 @@ was behind it.
 
 ## Usage
 
+From the cloned directory:
+
 ```sh
 vol -f memory.img -p plugin linux.netflow             # live connections
 vol -f memory.img -p plugin linux.netflow --scan      # also closed ones, from freed memory

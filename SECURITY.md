@@ -14,6 +14,6 @@ Please report privately, not in a public issue:
 Use GitHub's **Report a vulnerability** button on the repository's Security
 tab. Include the plugin version, the Volatility 3 version and the smallest
 image or excerpt that shows the problem, or a description of how to build
-one. You will get a reply within a week.
+one.
 
 Only the latest release is supported with fixes.
