@@ -9,10 +9,9 @@ What exists, what does not, and how sure we are. Every claim carries a status:
 - **Ours**: an inference from sources marked Read, or a result of this
   project's tests.
 
-The working notes with quotations and URLs for every item are in
-`notes/literature-raw.md`. Searches were web searches and source-tree reading
-on 2026-12-10 and 2026-12-11. No systematic database query (IEEE, ACM,
-Scopus) was run, and no vendor feature list for a commercial tool was opened.
+Searches were web searches and source-tree reading on 2026-12-10 and
+2026-12-11. No systematic database query (IEEE, ACM, Scopus) was run, and no
+vendor feature list for a commercial tool was opened.
 
 ## 1. Verdict
 
@@ -24,8 +23,7 @@ MemProcFS for the kernel's member names (`bytes_acked`, `bytes_received`,
 `bytes_sent`, `bytes_retrans`, `segs_in`, `segs_out`, `lsndtime`,
 `tcp_mstamp` and others) found no code that reads them from a dump. *(Read.)*
 
-Two parts of this project are not new, and the write-up should not claim
-them:
+Two parts of this project are not new:
 
 - Scanning memory for socket objects by a pointer signature. Volatility 2
   `linux_netscan` and Volatility 3 `linux.sockscan` (merged 2025-12-31) both
@@ -79,6 +77,16 @@ says so directly: "The Linux kernel does not maintain counters for the number
 of network accesses issued per process or per thread." Its optional `netatop`
 module and systemd's opt-in `IPAccounting=` are the nearest things.
 *(Read. "No equivalent exists" is absence of evidence.)*
+
+```mermaid
+flowchart TD
+    Q["How much data left the machine?"] --> F{"Were network flow<br>logs kept?"}
+    F -->|yes| N["Read the volume from them"]
+    F -->|no| O{"Which system?"}
+    O -->|Windows| W["SRUM database on disk:<br>per application, about 30 days"]
+    O -->|Linux| R["Socket counters in RAM:<br>per connection, until reused"]
+    R --> M["Needs a memory image"]
+```
 
 The in-kernel `tcp_sock` counters are therefore the only per-connection
 volume record on a default Linux install, and they exist only in RAM.

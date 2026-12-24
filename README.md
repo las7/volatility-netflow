@@ -5,28 +5,37 @@
 **How much data each TCP connection moved, when, and for which process,<br>
 recovered from a Linux memory image.**
 
-[![CI](https://github.com/las7/volatility-netflow/actions/workflows/ci.yml/badge.svg)](https://github.com/las7/volatility-netflow/actions/workflows/ci.yml)
 [![License: VSL 1.0](https://img.shields.io/badge/license-VSL%201.0-blue.svg)](LICENSE)
 [![Volatility 3](https://img.shields.io/badge/Volatility%203-%E2%89%A5%202.11-informational.svg)](https://github.com/volatilityfoundation/volatility3)
 
-<img src="docs/demo.svg" alt="linux.netflow --scan and linux.procio output on a memory image of a staged intrusion" width="100%">
+[Quick start](#quick-start) •
+[How it works](#how-it-works) •
+[Features](#features) •
+[Usage](#usage) •
+[Output](#reading-the-output) •
+[Limitations](#limitations) •
+[Documentation](#documentation)
+
+<img src="docs/demo.svg" alt="linux.netflow --scan and linux.procio run on a memory image of a staged intrusion" width="100%">
+
+<i>A staged intrusion: a fake <code>rsyslogd</code> (PID 1521) and the
+<code>rsync</code> it started, caught uploading.</i>
 
 </div>
 
-<sub>A staged intrusion. A second <code>rsyslogd</code> (PID 1521, child of
-1519, not the system's 851) holds the control link, and its child
-<code>rsync</code> is uploading. <code>--scan</code> also recovers closed
-connections from freed memory, including what is left of an earlier upload
-(the TIME_WAIT row). <code>linux.procio</code> shows the impostor wrote
-43 MB. Rows and columns trimmed; times cut to the millisecond.</sub>
+<br>
 
-Linux keeps no record of how much data a connection carried. Without flow
-logs, incident reports end up saying the volume could not be determined.
-The kernel does count every connection's bytes, exactly, but only in
-memory. `linux.netflow` and `linux.procio` are
-[Volatility 3](https://github.com/volatilityfoundation/volatility3) plugins
-that read those counters from a memory image, together with the times, the
-owners, and the connections that have already closed.
+Linux does not log how much data a connection carried. The kernel does count
+it, but only in memory.
+
+This project adds two plugins to
+[Volatility 3](https://github.com/volatilityfoundation/volatility3) that read
+those counters from a memory image:
+
+| Plugin | Shows |
+|---|---|
+| `linux.netflow` | Each TCP connection, open or closed, with its bytes, times and owner |
+| `linux.procio` | How much each process read and wrote |
 
 ## Quick start
 
@@ -35,143 +44,142 @@ git clone https://github.com/las7/volatility-netflow.git
 vol -p volatility-netflow/plugin -f memory.img linux.netflow
 ```
 
-That is the whole installation: `-p` points Volatility at the directory
-holding `linux/netflow.py`. You need Volatility 3 framework 2.11 or later
-(2.26 for `linux.procio`) and a symbol file for the image's kernel, as for
-any Linux plugin.
+There is nothing else to install. You need:
+
+- Volatility 3 framework 2.11 or later (2.26 for `linux.procio`)
+- A [symbol table](https://github.com/volatilityfoundation/volatility3#symbol-tables)
+  for the image's kernel, as for any Linux plugin
+
+## How it works
+
+<img src="docs/how-it-works.svg" alt="A memory image is searched three ways: programs' open files, the kernel's connection tables and, with --scan, freed memory. Each connection record found gives its bytes, times, owner and status." width="100%">
+
+The kernel keeps one record per TCP connection. The plugin reaches those
+records through the programs that hold them, through the kernel's own tables
+and, with `--scan`, by searching memory for the ones already closed.
+[Explained from zero](docs/explained-from-zero.md) walks through each step.
 
 ## Features
 
-- Bytes and segments sent, acknowledged and received per connection, from
-  the kernel's own counters (the figures `ss -i` shows)
-- When each end opened the connection, to the microsecond, and when it was
-  established and last used
-- Whether this machine accepted the connection or opened it
-- The process, user, cgroup (systemd unit, login session or container) and
-  network namespace behind each connection, including holders that `ss -p`
-  and `lsof` cannot see: io_uring rings, descriptors in flight over Unix
-  sockets, memory mappings, waiting AIO and io_uring requests, and blocked
-  system calls
-- Closed connections recovered from freed memory, with their counts and end
-  time (`--scan`)
-- Connections unlinked from the kernel's tables, processes hidden from the
-  task list, and counters restarted with `TCP_REPAIR` are flagged
-- Per-process I/O totals, as `/proc/<pid>/io` shows them, including what
-  exited children and threads did (`linux.procio`)
-- N/A where a value cannot be read, never 0, and a warning naming every
-  part of the image that is missing and what it costs
-- Linux 3.10 to 7.3 on 32-bit x86, x86-64 and arm64
+- Bytes and segments sent, acknowledged and received
+- When each connection was opened, established and last used
+- Which side opened it
+- The process, user, cgroup and network namespace behind it
+- Owners that `ss -p` and `lsof` miss, such as io_uring rings and memory
+  mappings
+- Closed connections, recovered from freed memory
+- Flags for hidden connections, hidden processes and reset counters
+- `N/A` for a value that cannot be read, never a false 0
 
-## Compared with the built-in plugins
+Works on Linux 3.10 to 7.3, on 32-bit x86, x86-64 and arm64.
+
+### Compared with the built-in plugins
 
 |  | `linux.sockstat` | `linux.sockscan` | `linux.netflow` |
 |---|:---:|:---:|:---:|
 | Addresses, ports and state | ✓ | ✓ | ✓ |
-| Protocols other than TCP | ✓ | ✓ |  |
-| Byte and segment counts |  |  | ✓ |
-| Opened, established and last-activity times |  |  | ✓ |
-| Live and closed connections told apart |  |  | ✓ |
-| Owners that hold no file descriptor |  |  | ✓ |
-| Connections hidden from the kernel's tables flagged |  |  | ✓ |
-
-Use `linux.sockstat` for UDP, Unix and other socket families. Use
-`linux.netflow` when the question is what a TCP connection carried and who
-was behind it.
+| UDP, Unix and other sockets | ✓ | ✓ | – |
+| Byte and segment counts | – | – | ✓ |
+| Connection times | – | – | ✓ |
+| Live and closed told apart | – | – | ✓ |
+| Owners without a file descriptor | – | – | ✓ |
+| Hidden connections flagged | – | – | ✓ |
 
 ## Usage
 
-From the cloned directory:
+Run these from the cloned directory:
 
 ```sh
-vol -f memory.img -p plugin linux.netflow             # live connections
-vol -f memory.img -p plugin linux.netflow --scan      # also closed ones, from freed memory
-vol -f memory.img -p plugin linux.netflow --pid 3994  # only what process 3994 holds
-vol -f memory.img -p plugin linux.procio              # per-process I/O
-vol -f memory.img -p plugin timeliner                 # the timeline, with connection events
+# Live connections
+vol -p plugin -f memory.img linux.netflow
+
+# Closed connections too
+vol -p plugin -f memory.img linux.netflow --scan
+
+# Only what process 3994 holds
+vol -p plugin -f memory.img linux.netflow --pid 3994
+
+# How much each process read and wrote
+vol -p plugin -f memory.img linux.procio
+
+# Volatility's timeline, with connection events
+vol -p plugin -f memory.img timeliner
 ```
 
 | Option | Effect |
 |---|---|
-| `--scan` | Also search physical memory for connections no longer in any kernel table, that is, closed ones. Reads the whole image once (about 1 s more per GiB) |
-| `--pid N [N ...]` | Only connections held by these processes (`linux.procio`: only these processes) |
-| `--all` | Also show listening sockets, sockets that never had a peer, copies (COPY), and the handshake records of connections that have a row of their own |
-| `--no-sockets` | `linux.procio` only: leave out the TCP columns, which is faster |
+| `--scan` | Search all of memory for closed connections (adds about 1 s per GiB) |
+| `--pid N [N ...]` | Show only these processes |
+| `--all` | Add listening sockets, sockets without a peer, and duplicate records |
+| `--no-sockets` | Skip the TCP columns of `linux.procio`, which is faster |
 
 ## Reading the output
 
-Each row has a status:
+Every connection has a status:
 
 | Status | Meaning |
 |---|---|
-| OPEN | A process holds it |
-| PENDING | Established, waiting for a server to accept it |
-| ORPHAN | The program closed it; the kernel is still finishing |
-| UNOWNED | Alive and held by no process |
-| KERNEL | Made by the kernel for its own use, such as an NFS mount's connection |
-| HALFOPEN | A connection request answered but not completed |
-| TIMEWAIT | Closed by this side; the kernel keeps a stub with its addresses |
-| FREED | Closed, and recovered from memory not yet reused (`--scan`) |
-| UNLINKED | Alive but missing from the table its state puts it in, as when a rootkit hides it |
-| COPY | The bytes of a connection somewhere the kernel never keeps one (`--all`) |
+| `OPEN` | Held by a process |
+| `PENDING` | Established, waiting for a server to accept it |
+| `ORPHAN` | Closed by its program; the kernel is still finishing |
+| `UNOWNED` | Alive, but held by no process |
+| `KERNEL` | Made by the kernel for its own use, such as an NFS mount |
+| `HALFOPEN` | Requested and answered, but not completed |
+| `TIMEWAIT` | Closed by this side; only a stub is left |
+| `FREED` | Closed, and recovered from freed memory (`--scan`) |
+| `UNLINKED` | Alive, but missing from the kernel's tables, as when a rootkit hides it |
+| `COPY` | A stray copy of a connection's record (`--all`) |
 
-Warnings are part of the result. They say when the image was not copied in
-a single instant, what is missing from it, when the clock was set or the
-machine slept, and what looks hidden. [docs/reference.md](docs/reference.md)
-explains every column, status and warning.
+> [!IMPORTANT]
+> Read the warnings too. They say what is missing from the image, whether the
+> clock was changed, and what looks hidden.
+
+The [reference](docs/reference.md) explains every column, status and warning.
 
 ## Testing
 
-Each scenario runs in a virtual machine that records the truth (every
-connection's bytes and times, as the kernel reported them) before its memory
-is dumped, and the plugins' output is checked against it.
+Test machines record what every connection really did before their memory is
+captured. The plugins' output is then checked against that record.
 
-- 20 kernels from 3.10 to 7.3 (Ubuntu, Debian, AlmaLinux, CentOS) on
-  32-bit x86, x86-64 and arm64: 7,392 checks, none failing
-- Structure layouts of 157 kernel builds, from 2.6 to 7.3
-- Six public images the project did not make: the Volatility test image,
-  two *Art of Memory Forensics* samples (one with the KBeast rootkit), and
-  the SSTIC 2020, FCSC 2020 and 13Cubed challenges
-- 1,750 deliberately damaged images: no crashes and no invented
-  connections
-- Rootkit-style hiding, `TCP_REPAIR` counter resets, and four staged
-  intrusions investigated blind
+| Tested on | Result |
+|---|---|
+| 20 kernels, 3.10 to 7.3 | 7,392 checks, none failing |
+| 157 kernel builds, 2.6 to 7.3 | Structure layouts all read correctly |
+| 1,750 damaged images | No crashes, no invented connections |
+| 6 public images, such as the SSTIC 2020 and 13Cubed challenges | Every check agrees |
+| 4 staged intrusions, investigated blind | 50 of 62 facts recovered |
 
-The full results are in [docs/test-report.md](docs/test-report.md).
+The [test report](docs/test-report.md) has the full results.
 
 ## Limitations
 
-- TCP only, and counts and times only: no packet contents.
-- The kernel keeps byte counts from Linux 4.1, and bytes sent from 4.19
-  (some vendor kernels, such as RHEL 7's 3.10, have them earlier). Older
-  kernels still give addresses, owners and times.
-- A closed connection can be recovered only until its memory is reused:
-  for hours on a quiet host, for seconds on a busy one. A connection this
-  side closed leaves a 60-second TIME_WAIT stub with its addresses and close
-  time but no counts.
-- Times are in the machine's clock as it stood at the capture. A clock that
-  was set, or a sleep, before the capture is reported, not corrected.
-- Anyone with kernel access can change what memory shows. A program run as
-  root can restart a connection's counters with `TCP_REPAIR`; this is
-  flagged unless the rebuild was timed to within about three seconds.
+- Only TCP is covered, and only counts and times, not packet contents.
+- Received and acknowledged bytes are counted from Linux 4.1, and sent bytes
+  from 4.19. Some vendor kernels have them earlier.
+- A closed connection can be recovered until its memory is reused: hours on a
+  quiet host, seconds on a busy one.
+- Times follow the machine's clock. If it was changed before the capture, the
+  plugin says so but does not correct them.
+- Someone with root can alter what memory shows. Counters reset with
+  `TCP_REPAIR` are flagged in most cases, not all.
 - arm64 images need a Volatility build with an AArch64 layer.
 
 ## Documentation
 
-- [Reference](docs/reference.md): every column, owner notation, status and
-  warning
-- [Explained from zero](docs/explained-from-zero.md): what the plugins do
-  and why it works, for readers new to Linux internals
-- [Kernel notes](docs/kernel-notes.md): the kernel facts relied on, by
-  version, with sources
-- [Test report](docs/test-report.md) and [prior work](docs/literature.md)
+| Document | Covers |
+|---|---|
+| [Reference](docs/reference.md) | Every column, owner notation, status and warning |
+| [Explained from zero](docs/explained-from-zero.md) | How it works, for readers new to Linux internals |
+| [Kernel notes](docs/kernel-notes.md) | The kernel facts relied on, by version, with sources |
+| [Test report](docs/test-report.md) | What was tested, and the results |
+| [Prior work](docs/literature.md) | Related tools and research |
 
 ## Contributing
 
-Bug reports are the most useful contribution. Please include the kernel
-version, the Volatility version and the command you ran. See
-[CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for
-security problems.
+Bug reports are welcome. Include the kernel version, the Volatility version and
+the command you ran. See [CONTRIBUTING.md](CONTRIBUTING.md) for code changes and
+[SECURITY.md](SECURITY.md) for security problems.
 
 ## License
 
-[Volatility Software License 1.0](LICENSE), the license of Volatility 3.
+[Volatility Software License 1.0](LICENSE), the same as Volatility 3.
