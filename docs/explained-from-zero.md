@@ -40,14 +40,6 @@ questions that are otherwise unanswerable after the fact:
 - Which connections ended shortly before the memory was captured, and how much
   did they carry?
 
-```mermaid
-flowchart LR
-    A["Connections send<br>and receive data"] --> B["The kernel keeps<br>a tally of each"]
-    B --> C["Someone copies<br>the memory"]
-    C --> D["The plugins read<br>the tallies"]
-    D --> E["Who, when,<br>and how much"]
-```
-
 `linux.netflow` reads the tallies out of a memory image for every TCP
 connection it can find, including some that have already ended.
 `linux.procio` reads a different tally the system keeps per program: total
@@ -319,15 +311,6 @@ same instant in the image. A stamp that is 5,000 ticks behind the current
 count, at 1000 ticks per second, happened 5 seconds before the image was
 taken.
 
-```mermaid
-flowchart LR
-    S["Stamp in the record<br>tick 995,000"] --> D["5,000 ticks apart"]
-    N["Kernel's tick count now<br>1,000,000"] --> D
-    D -->|"1000 ticks a second"| A["5 seconds ago"]
-    T["Kernel's date now<br>12:00:05"] --> R["12:00:00"]
-    A --> R
-```
-
 ### 5.3 The overflow problem, and how it is solved
 
 The stamps hold only the lower 32 bits of the tick counter. At 1000 ticks per
@@ -507,16 +490,6 @@ number was picked: when the program asked to connect, on the side that
 opened the connection, and when the first packet arrived, on the side that
 accepted it.
 
-```mermaid
-flowchart LR
-    R["Record: where the count<br>stands, less bytes counted"] --> N["Starting number"]
-    K["Secret, from the image"] --> H["Scramble of the<br>addresses and ports"]
-    N --> M(("minus"))
-    H --> M
-    M --> C["Clock reading within<br>a 274.878 s period"]
-    C --> O["<b>Opened By</b>"]
-```
-
 Two details make this work. First, a connection record does not keep its
 starting number, but it keeps where the count stands now and how many bytes
 have been counted (section 4), and the difference is the start. That needs
@@ -656,17 +629,6 @@ and gives that connection no opening time. Two uses:
 ---
 
 ## 6. Finding the records in a memory image
-
-```mermaid
-flowchart LR
-    I[("Memory image")]
-    I --> A["Route one:<br>programs' descriptors"]
-    I --> B["Route two:<br>the kernel's tables"]
-    I --> C["Route three:<br>search all of memory"]
-    A --> A1["OPEN, or UNLINKED if<br>missing from its table"]
-    B --> B1["PENDING, ORPHAN,<br>KERNEL, UNOWNED,<br>TIMEWAIT, HALFOPEN"]
-    C --> C1["FREED, COPY, or<br>UNLINKED if still in use"]
-```
 
 ### 6.1 Knowing the layout
 
@@ -813,19 +775,6 @@ test deliberately breaks the chain of a kernel table that leads to a record.
 On a real machine an UNLINKED row deserves a close look, since hiding a
 connection from the kernel's tables is what a rootkit would do.
 
-```mermaid
-flowchart TD
-    H["Fingerprint found"] --> B{"Does a believable<br>record surround it?"}
-    B -->|no| X["Ignored"]
-    B -->|yes| V{"Can its counters<br>belong together?"}
-    V -->|no| Y["Dropped, and counted"]
-    V -->|yes| K{"Is it a copy of<br>another record?"}
-    K -->|yes| COPY
-    K -->|no| U{"Is its users<br>count zero?"}
-    U -->|yes| FREED
-    U -->|no| UNLINKED
-```
-
 **Copies.** The search also turns up exact copies of connection records in
 places where the kernel never keeps one. The usual cause is the capture
 itself: a tool that writes the image to the machine's own disk leaves parts
@@ -938,21 +887,6 @@ so the allocator is told never to wipe this type on free. We read this in the
 kernel source for versions 5.4, 6.8 and 7.3. No mainstream distribution we
 checked turns `init_on_free` on by default in any case.
 
-A closed connection can be recovered in both middle stages:
-
-```mermaid
-stateDiagram-v2
-    state "Slot in use: a live connection" as Used
-    state "Slot free: the old record is still there" as Free
-    state "Block given back: the old record is still there" as Back
-    state "Overwritten: gone" as Gone
-    [*] --> Used: connection opens
-    Used --> Free: connection ends
-    Free --> Gone: a new connection takes the slot
-    Free --> Back: every slot in the block is free
-    Back --> Gone: something else takes the memory
-```
-
 ### 7.3 What a finished record still contains
 
 Closing a connection in the normal way clears almost nothing in the record:
@@ -1022,15 +956,9 @@ the general memory pool, where anything can claim and erase it.
 | ... after 60 minutes | 179 of 400 |
 | 400 close, then more than 400 new ones are open at the same time | 0 of 400 |
 
-The rows where 400 connections close at once on a quiet machine, as a chart:
+The first four rows run by run, with a fifth case of 10,000 new connections:
 
-```mermaid
-xychart-beta
-    title "Recovered, of 400"
-    x-axis ["at once", "1 min", "10 min", "30 min", "60 min"]
-    y-axis "Recovered" 0 --> 400
-    bar [375, 335, 335, 335, 179]
-```
+<img src="survival.svg" alt="Closed connections recovered in three runs each: 40, 40 and 39 of 40 with no new connections; 34, 34 and 38 after 100; 3, 0 and 10 after 2,000 one at a time; 24, 0 and 0 after 10,000; none after 2,000 at 8 at a time" width="100%">
 
 In plain terms: remnants are **recent history**. On a quiet machine (a
 database server with pooled connections, a jump host, a workstation, an
@@ -1088,12 +1016,6 @@ opened the connection, False means this machine did. **Peer TTL** gives the
 far end's TTL as it arrived: a little under 64 suggests a Linux or macOS
 machine a few routers away, a little under 128 a Windows one. The far end
 sets that number, so it is a hint, not proof.
-
-```mermaid
-flowchart LR
-    A["Far end connects"] --> B["This machine accepts:<br>the kernel stamps the socket"] --> C["Accepted: True"]
-    D["This machine connects"] --> E["No stamp, whatever<br>port it uses"] --> F["Accepted: False"]
-```
 
 One trick remains. A program can accept a connection, disconnect the socket,
 and connect it somewhere else; the socket keeps its stamp. But a socket made
@@ -1219,12 +1141,6 @@ added to the *parent's*. The plugin shows this inherited share separately
 carries their totals, even though neither process exists any more. A web
 server carries the totals of every helper it ran.
 
-```mermaid
-flowchart LR
-    T["tar wrote 900 MB<br>and exited"] --> S["shell, still running<br><b>Exited WChar</b>: 940 MB"]
-    C["curl wrote 40 MB<br>and exited"] --> S
-```
-
 **What it does not count.** Programs can send network data in two ways. The
 `write` family is counted in WChar. The `send` family is not. We measured this
 on every kernel in the test matrix: 3 MB moved with `send`/`recv` left all
@@ -1344,21 +1260,6 @@ namespace and cgroup exactly.
 A second, independent check compares against the system's own `ss` listing of
 every connection on the machine, and for the second plugin against
 `/proc/<pid>/io` of every process.
-
-```mermaid
-sequenceDiagram
-    participant W as Test program
-    participant K as Kernel
-    participant M as Memory image
-    participant C as Checker
-    W->>K: open, use and close connections
-    W->>K: what are the official statistics?
-    K->>W: bytes, times, state
-    W->>C: written down as the truth
-    K->>M: machine frozen, memory copied
-    M->>C: what the plugin reads from the copy
-    Note over C: every value compared
-```
 
 ### 12.2 Kernels and machines
 

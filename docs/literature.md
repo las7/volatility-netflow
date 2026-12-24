@@ -78,16 +78,6 @@ of network accesses issued per process or per thread." Its optional `netatop`
 module and systemd's opt-in `IPAccounting=` are the nearest things.
 *(Read. "No equivalent exists" is absence of evidence.)*
 
-```mermaid
-flowchart TD
-    Q["How much data left the machine?"] --> F{"Were network flow<br>logs kept?"}
-    F -->|yes| N["Read the volume from them"]
-    F -->|no| O{"Which system?"}
-    O -->|Windows| W["SRUM database on disk:<br>per application, about 30 days"]
-    O -->|Linux| R["Socket counters in RAM:<br>per connection, until reused"]
-    R --> M["Needs a memory image"]
-```
-
 The in-kernel `tcp_sock` counters are therefore the only per-connection
 volume record on a default Linux install, and they exist only in RAM.
 *(Ours.)*

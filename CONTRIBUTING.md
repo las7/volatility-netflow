@@ -20,32 +20,22 @@ the addresses, processes and often the data of the machine they came from.
 If a problem can only be shown with an image, say so in the issue and a way
 to share it privately can be arranged.
 
-## How the code fits together
+## Finding your way around the code
 
-```mermaid
-flowchart TD
-    subgraph netflow["plugin/linux/netflow.py"]
-        N["<b>NetFlow</b><br>the plugin: collect() runs every step"]
-        subgraph find["Find"]
-            P["PointerReader and its subclasses<br>who holds each socket"]
-            S["PointerScanner<br>--scan"]
-        end
-        subgraph decode["Decode"]
-            D["SockDecoder, StructReader<br>bytes to values"]
-        end
-        subgraph date["Date"]
-            K["KernelClock<br>ticks and stamps to dates"]
-            I["IsnClock, SynCookies<br>opening times"]
-        end
-        F["Flow<br>one row"]
-    end
-    subgraph procio["plugin/linux/procio.py"]
-        O["<b>ProcIO</b>"]
-    end
-    N --> find --> decode --> F
-    N --> date --> F
-    O -->|"owned_sockets()"| N
-```
+`NetFlow.collect()` in `plugin/linux/netflow.py` runs every step:
+
+| Step | Where |
+|---|---|
+| Find what each process holds | `_walk_fd_tables()`, `RingFiles`, `UnixQueues` |
+| Find the rest of the live ones | `_walk_established_hash()`, `_walk_listening_hash()` |
+| Name less obvious holders | `SocketMappings`, `SocketWaiters`, `AioContexts`, `IoWorkers`, `ThreadStacks` |
+| Find closed ones (`--scan`) | `_scan_physical()`, `PointerScanner` |
+| Turn bytes into values | `SockDecoder`, `StructReader`; one `Flow` for each connection |
+| Turn stamps into dates | `KernelClock`; `IsnClock` and `SynCookies` for opening times |
+| Decide the status | `_classify()` |
+
+`linux.procio` (`plugin/linux/procio.py`) takes its TCP totals from
+`NetFlow.owned_sockets()`.
 
 ## Making a change
 
@@ -74,14 +64,6 @@ flowchart TD
 
 3. Document what users see. Every column, status and warning has a row in
    `docs/reference.md`, and every option is in the README.
-
-   ```mermaid
-   flowchart LR
-       A["Your change"] --> B{"What does<br>it affect?"}
-       B -->|"a column, status<br>or warning"| R["docs/reference.md"]
-       B -->|"an option"| M["README.md"]
-       B -->|"kernel-version<br>behaviour"| K["docs/kernel-notes.md"]
-   ```
 
 4. In the pull request, say which kernels and images the change was run on,
    and what the output was before and after.

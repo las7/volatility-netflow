@@ -9,7 +9,7 @@ recovered from a Linux memory image.**
 [![Volatility 3](https://img.shields.io/badge/Volatility%203-%E2%89%A5%202.11-informational.svg)](https://github.com/volatilityfoundation/volatility3)
 
 [Quick start](#quick-start) •
-[How it works](#how-it-works) •
+[Example](#example) •
 [Features](#features) •
 [Usage](#usage) •
 [Output](#reading-the-output) •
@@ -50,11 +50,19 @@ There is nothing else to install. You need:
 - A [symbol table](https://github.com/volatilityfoundation/volatility3#symbol-tables)
   for the image's kernel, as for any Linux plugin
 
+## Example
+
+The connections in the image above, laid out in time:
+
+<img src="docs/timeline.svg" alt="Timeline of the staged intrusion: a control link held by the fake rsyslogd from 22:07:53, a first upload that ended at 22:08:44, a second upload by rsync that started then and was still sending at capture, and three short harmless health checks" width="100%">
+
+The first upload ended before the capture, so its own byte count is gone. The
+process that sent it still shows 43 MB written in `linux.procio`: the 21.7 MB
+file it staged, and the same 21.7 MB sent.
+
 ## How it works
 
-<img src="docs/how-it-works.svg" alt="A memory image is searched three ways: programs' open files, the kernel's connection tables and, with --scan, freed memory. Each connection record found gives its bytes, times, owner and status." width="100%">
-
-The kernel keeps one record per TCP connection. The plugin reaches those
+The kernel keeps one record for each TCP connection. The plugin reaches those
 records through the programs that hold them, through the kernel's own tables
 and, with `--scan`, by searching memory for the ones already closed.
 [Explained from zero](docs/explained-from-zero.md) walks through each step.

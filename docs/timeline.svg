@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="931" height="348" viewBox="0 0 931 348" role="img">
+<title>The staged intrusion&#x27;s connections, from one memory image</title>
+<rect x="0.5" y="0.5" width="930" height="347" rx="10" fill="#0d1117" stroke="#30363d"/>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="13">
+<rect x="22.0" y="21" width="12.0" height="12" rx="2" fill="#3fb950"/>
+<text x="42.0" y="32" fill="#7d8590">open when memory was captured</text>
+<rect x="290.0" y="21" width="12.0" height="12" rx="2" fill="#d29922"/>
+<text x="310.0" y="32" fill="#7d8590">already closed, recovered with --scan</text>
+<path d="M176.0 60L176.0 310" stroke="#30363d"/>
+<text x="176.0" y="330" fill="#7d8590" text-anchor="middle">22:07:30</text>
+<path d="M271.5 60L271.5 310" stroke="#30363d"/>
+<text x="271.5" y="330" fill="#7d8590" text-anchor="middle">22:08:00</text>
+<path d="M366.9 60L366.9 310" stroke="#30363d"/>
+<text x="366.9" y="330" fill="#7d8590" text-anchor="middle">22:08:30</text>
+<path d="M462.4 60L462.4 310" stroke="#30363d"/>
+<text x="462.4" y="330" fill="#7d8590" text-anchor="middle">22:09:00</text>
+<path d="M557.8 60L557.8 310" stroke="#30363d"/>
+<text x="557.8" y="330" fill="#7d8590" text-anchor="middle">22:09:30</text>
+<path d="M653.3 60L653.3 310" stroke="#30363d"/>
+<text x="653.3" y="330" fill="#7d8590" text-anchor="middle">22:10:00</text>
+<path d="M748.7 60L748.7 310" stroke="#30363d"/>
+<text x="748.7" y="330" fill="#7d8590" text-anchor="middle">22:10:30</text>
+<path d="M844.2 60L844.2 310" stroke="#30363d"/>
+<text x="844.2" y="330" fill="#7d8590" text-anchor="middle">22:11:00</text>
+<path d="M905.0 60L905.0 310" stroke="#7d8590" stroke-dasharray="3 3"/>
+<text x="905.0" y="54" fill="#7d8590" text-anchor="end">captured</text>
+<text x="22.0" y="90" fill="#e6edf3" font-weight="bold">Control link</text>
+<text x="22.0" y="107" fill="#7d8590">fake rsyslogd</text>
+<rect x="249.7" y="78" width="655.3" height="14" rx="2" fill="#3fb950"/>
+<text x="249.7" y="109" fill="#e6edf3">7,496 bytes out, 3,170 in</text>
+<text x="22.0" y="148" fill="#e6edf3" font-weight="bold">First upload</text>
+<text x="22.0" y="165" fill="#7d8590">closed</text>
+<rect x="414.2" y="136" width="6.0" height="14" rx="2" fill="#d29922"/>
+<text x="414.2" y="167" fill="#e6edf3">ended here; its byte count is gone</text>
+<text x="22.0" y="206" fill="#e6edf3" font-weight="bold">Second upload</text>
+<text x="22.0" y="223" fill="#7d8590">rsync</text>
+<rect x="414.3" y="194" width="490.7" height="14" rx="2" fill="#3fb950"/>
+<text x="414.3" y="225" fill="#e6edf3">1,261,568 bytes out, still sending</text>
+<text x="22.0" y="264" fill="#e6edf3" font-weight="bold">Health check</text>
+<text x="22.0" y="281" fill="#7d8590">harmless</text>
+<rect x="538.0" y="252" width="6.0" height="14" rx="2" fill="#d29922"/>
+<rect x="633.7" y="252" width="6.0" height="14" rx="2" fill="#d29922"/>
+<rect x="825.2" y="252" width="6.0" height="14" rx="2" fill="#d29922"/>
+<text x="538.0" y="283" fill="#e6edf3">83 bytes out, 60 in, each time</text>
+</g>
+</svg>

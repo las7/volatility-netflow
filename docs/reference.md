@@ -81,19 +81,6 @@ than its descriptor table, and the plugin looks in all of them:
 | `~T` | Thread T of the process waits in a system call on the socket (an accept, a receive, a send or a connect, or a `poll()` or `select()`) after another thread closed the descriptor. Also an io_uring worker thread T of the process (`iou-wrk`, 5.12) running a request on the socket that waits on something else, as a splice from an empty pipe into the socket does |
 | `~T?` | Thread T whose kernel stack, in the part in use, holds two of the socket's three records (its sock, its socket and its file): most likely a system call it is in works on the socket while it waits on something else, as such a splice by a thread does from 6.5 (before, its stack holds the file alone, and the socket shows as UNOWNED). One record alone is not taken: a stack also holds addresses earlier calls left, of records since freed whose memory may now be the socket's. Read where the symbol table gives a thread's stack and saved stack pointer (x86, arm64) |
 
-```mermaid
-flowchart LR
-    P["Process 1234"]
-    P --> D["Descriptor 5"] -->|"5"| S(["TCP socket"])
-    P --> R["io_uring ring at 7"] -->|"7:3"| S
-    P --> G["Registered ring 0"] -->|"r0:3"| S
-    P --> U["Message waiting at<br>Unix socket 6"] -->|"6&lt;0"| S
-    P --> M["Memory mapping"] -->|"mem"| S
-    P --> Q["Request waiting<br>in ring 7"] -->|"7~"| S
-    P --> I["AIO poll request"] -->|"aio~"| S
-    P --> T["Thread 1240 in<br>a system call"] -->|"~1240"| S
-```
-
 The places after `N` hold a socket with no descriptor of its own, and `ss -p`,
 `lsof` and `linux.lsof` name no process for it. The waiting places (`~`) are
 looked for only for a socket nothing else holds, and a thread's stack (`~T?`)
@@ -147,20 +134,6 @@ flowchart TD
 ```
 
 ## Reading the numbers
-
-
-Where each byte column is counted. **Unacked Bytes** is everything written and
-not yet confirmed.
-
-```mermaid
-flowchart LR
-    W["Program writes"] --> Q["Waiting to be sent"]
-    Q --> S["Sent<br><b>Bytes Sent</b>"]
-    S -->|"arrives"| A["Confirmed by the far end<br><b>Bytes Acked</b>"]
-    S -->|"lost"| X["Sent again<br><b>Bytes Retrans</b>"]
-    X -->|"counted again"| S
-    N["Arrives in order<br><b>Bytes Received</b>"] --> U["Not read yet<br><b>Unread Bytes</b>"] --> P["Program reads"]
-```
 
 Rules of thumb, each checked against live systems:
 
@@ -264,14 +237,6 @@ Printed as warnings, because they change how the rows are to be read:
 | Cancelled Write Bytes | Written, then discarded before reaching storage (file deleted or truncated) |
 | Exited RChar, Exited WChar, Exited Read Bytes, Exited Write Bytes | The part of the totals inherited from threads that exited and children that exited and were reaped |
 | TCP Sockets, TCP Bytes Acked, TCP Bytes Received | From `linux.netflow`, for the connections the process holds open: in its descriptor table, in an io_uring ring it has open, in a message waiting at a Unix socket it holds, in a mapping of its memory, or by an io_uring request, AIO request or system call of its own waiting on one no process otherwise holds (not one found only on a thread's kernel stack, `~T?`, which may be left from an earlier call), and under its Multipath TCP and SMC sockets (Owners). N/A with `--no-sockets` (faster: sockets are not looked for), when the sockets cannot be read, for a process whose descriptor table, open files or sockets are not all in the image, and for the byte totals on kernels before 4.1, which count no TCP bytes (0 for a process that holds none) |
-
-```mermaid
-flowchart LR
-    T1["Running threads"] -->|"added up"| P["Process totals<br><b>RChar, WChar, ...</b>"]
-    T2["Threads that exited"] --> E["Inherited part<br><b>Exited columns</b>"]
-    C["Children that exited<br>and were reaped"] --> E
-    E --> P
-```
 
 `send()` and `recv()` are not counted in RChar/WChar; `write()` and `read()`
 on a socket are. The TCP columns exist because of that.

@@ -24,15 +24,6 @@ and the plugin tell them apart.
 Nesting of the full socket, each at offset 0 of the next:
 `sock_common` ⊂ `sock` ⊂ `inet_sock` ⊂ `inet_connection_sock` ⊂ `tcp_sock`.
 
-Each arrow means "is the first part of":
-
-```mermaid
-flowchart LR
-    C["sock_common"] --> S["sock"] --> I["inet_sock"] --> K["inet_connection_sock"] --> T["tcp_sock<br>any other state"]
-    C --> W["tcp_timewait_sock<br>state 6"]
-    C --> R["tcp_request_sock<br>state 12"]
-```
-
 ### 1.2 Members read
 
 | Plugin use | Member | Notes |
@@ -72,20 +63,6 @@ name wherever they are.
 | `segs_out`, `data_segs_out` | `__tcp_transmit_skb()` | |
 | `segs_in`, `data_segs_in` | `tcp_segs_in()` (`include/net/tcp.h`) | |
 
-```mermaid
-flowchart LR
-    subgraph out["Sending"]
-        X["__tcp_transmit_skb()"] --> X1["bytes_sent<br>segs_out<br>data_segs_out"]
-        Y["__tcp_retransmit_skb()"] --> Y1["bytes_retrans"]
-        Y -->|"calls"| X
-    end
-    subgraph in["Receiving"]
-        G["tcp_segs_in()"] --> G1["segs_in<br>data_segs_in"]
-        V["tcp_rcv_nxt_update()"] --> V1["bytes_received"]
-        A["tcp_snd_una_update()"] --> A1["bytes_acked"]
-    end
-```
-
 All eight are zeroed by `tcp_disconnect()` in current kernels (section 5.3)
 and nowhere else.
 
@@ -117,16 +94,6 @@ only if the member is 8 bytes wide.
 | `bytes_sent`, `bytes_retrans` | ba113c3aa79a, fb31c9b9f6c8 | 4.19 |
 | Cache-line regrouping of `tcp_sock` | d5fed5addb2b | 6.8 |
 
-```mermaid
-timeline
-    4.1 : bytes_acked : bytes_received
-    4.2 : segs_in : segs_out
-    4.6 : data_segs_in : data_segs_out
-    4.12 : tcp_mstamp
-    4.13 : tcp_mstamp in microseconds
-    4.19 : bytes_sent : bytes_retrans
-```
-
 Red Hat's kernels differ from the mainline release they are named after:
 the 3.10.0-1160 kernel of RHEL / CentOS 7 has `bytes_acked`,
 `bytes_received`, `segs_in`, `segs_out` and the 4.1-style timekeeper
@@ -147,13 +114,6 @@ is `socket_file_ops` has `private_data` pointing at a `struct socket`, whose
 `sk` is the object. Tasks that share a `files_struct` (threads) are visited
 once. The array is read page by page: a page that is not in the image loses
 only the descriptors in it, and the process is reported as not read in full.
-
-```mermaid
-flowchart TD
-    T["task_struct"] -->|files| F["files_struct"] -->|fdt| D["fdtable"] -->|"fd[N]"| L["file"]
-    L -->|private_data| S["socket"] -->|sk| K["tcp_sock"]
-    S -->|sk| M["mptcp_sock"] -->|conn_list| C["mptcp_subflow_context"] -->|tcp_sock| K
-```
 
 A Multipath TCP socket (`sk_protocol` 262) is not a TCP socket. Its
 `mptcp_sock.conn_list` links `mptcp_subflow_context` entries whose `tcp_sock`
@@ -247,18 +207,6 @@ process whose `mm` a mapping is in (more than one after `CLONE_VM`
 without `CLONE_THREAD`; not a kernel thread borrowing it), at `mem`.
 Walking every process's mappings instead, as `lsof` does, took 1.4 s for
 3,300 mappings on a lab image, three times the plugin's run.
-
-Which table holds what:
-
-```mermaid
-flowchart LR
-    L["LISTEN"] --> LH["Listening hash (3.2a)"]
-    S["Full socket, SYN_SENT onward"] --> EH["Established hash (3.2)"]
-    W["Time-wait stub"] --> EH
-    R["Request, 4.4 and later"] --> EH
-    Q["Request, before 4.4"] --> LQ["Its listener's queue (3.2b)"]
-    C["Closed and freed"] --> P["No table: scan (3.3)"]
-```
 
 ### 3.2 The established hash
 
@@ -697,19 +645,6 @@ established socket gives neither number, so the plugin gives no opening
 time and names no cookie. The flood test on Ubuntu's 3.13 checks that it
 gives none: 160 ends without an opening time, no cookie named.
 
-```mermaid
-flowchart TD
-    U["snd_una - bytes_acked<br>(less 1 on the accepting side)"] --> I["Initial sequence<br>number"]
-    S["net_secret, addresses,<br>ports"] --> H["Hash"]
-    I --> D(("minus"))
-    H --> D
-    D --> P["Wall clock,<br>modulo 274.88 s"]
-    P --> O["Opened By: last such moment<br>not after the earliest record"]
-    O --> E{"Whole period<br>ruled out?"}
-    E -->|yes| X["Opened Exact: True"]
-    E -->|no| Z["Opened Exact: False"]
-```
-
 Subtracting the hash leaves the wall clock at the opening, modulo 274.88 s,
 to 64 ns (128 ns on the accepting side). Which period it was needs a bound
 from elsewhere. Nothing a socket records is older than its opening, so the
@@ -924,22 +859,6 @@ cookie is the server's initial sequence number
     + count << 24
     + (hash(addresses, ports, count, secret 1) + segment-size index) mod 2^24
 
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant S as Server
-    C->>S: SYN
-    alt request queue has room
-        S->>S: keep a request
-        S->>C: SYN-ACK, number from the clock
-    else request queue is full
-        S->>C: SYN-ACK, number is the cookie
-        Note over S: nothing is kept
-    end
-    C->>S: ACK of that number
-    Note over S: a cookie is checked,<br>then the socket is made
-```
-
 `count` is `jiffies_64 / (60 * HZ)` (`tcp_cookie_time()`); a cookie is
 accepted for two counts after it was made (four before 3.13). The index
 picks the segment size from a table of four (eight before 3.13): 536, 1300,
@@ -1021,17 +940,6 @@ ordinary connections named.
 
 ## 5. End of life
 
-```mermaid
-flowchart TD
-    E["Connection in use"] -->|"orderly close"| D["tcp_done()"]
-    E -->|"abortive close"| A["tcp_disconnect()"]
-    D --> K["Kept: counters, stamps,<br>addresses, remote port"]
-    A --> Z["Remote port and counters zeroed<br>(which ones: 5.3)<br>Kept: stamps, remote address"]
-    K --> F["Freed, contents in place (5.2)"]
-    Z --> F
-    D -->|"this side closed first"| T["Time-wait stub, 60 s"]
-```
-
 ### 5.1 Orderly close
 
 `tcp_close()` → state machine → `tcp_done()` / `inet_csk_destroy_sock()`:
@@ -1070,14 +978,6 @@ The full socket is freed at that point.
   free pages, where the scan still finds them until the page is handed out
   again. With `init_on_alloc=1` (the default on the distributions tested) a
   page is zeroed when handed out.
-
-```mermaid
-flowchart LR
-    L["Live object"] -->|"last reference dropped"| F["Free slot<br>contents in place"]
-    F -->|"slot reused"| X["Overwritten"]
-    F -->|"slab empty"| P["Free page<br>contents in place"]
-    P -->|"page handed out"| X
-```
 
 This is why the plugin scans physical memory instead of walking slab
 free lists: most remnants of a burst of closes are no longer in the cache.
@@ -1406,14 +1306,6 @@ and is not told apart.
 
 `struct task_io_accounting` is embedded in `task_struct.ioac` (per thread)
 and `signal_struct.ioac` (per process).
-
-```mermaid
-flowchart LR
-    X["Exiting thread's ioac"] -->|"__exit_signal()"| S["signal->ioac"]
-    C["Reaped child's ioac<br>and signal->ioac"] -->|"wait_task_zombie()"| S
-    T["Live threads' ioac"] --> P["/proc/&lt;pid&gt;/io"]
-    S --> P
-```
 
 - `/proc/<pid>/io` is `do_io_accounting(whole=1)` (`fs/proc/base.c`):
   `signal->ioac` plus every live thread's `ioac`.
