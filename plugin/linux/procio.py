@@ -20,7 +20,7 @@ from volatility3.framework.configuration import requirements
 from volatility3.framework.constants import architectures
 from volatility3.framework.interfaces import plugins
 from volatility3.framework.objects import utility
-from volatility3.plugins.linux import netflow, pslist
+from volatility3.plugins.linux import netflow, netflow_clocks, netflow_owners, pslist
 
 vollog = logging.getLogger(__name__)
 
@@ -156,7 +156,7 @@ class ProcIO(plugins.PluginInterface):
             return unknown, dict(unknown), None
         total = dict(exited)
         try:
-            threads, whole = netflow.list_threads(task)
+            threads, whole = netflow_owners.list_threads(task)
             if not whole:
                 return unknown, exited, None
             for thread in threads:
@@ -209,10 +209,12 @@ class ProcIO(plugins.PluginInterface):
         unread_io: List[int] = []
         unknown_parent: List[int] = []
         vmlinux = self.context.modules[self.config["kernel"]]
-        boot_ns = netflow.KernelClock(self.context, vmlinux, ticks=False).boot_wall_ns
-        processes, whole = netflow.list_processes(vmlinux)
-        off_the_list = netflow.processes_off_the_list(self, processes)
-        if netflow.zombie_state(vmlinux) is None:
+        boot_ns = netflow_clocks.KernelClock(
+            self.context, vmlinux, ticks=False
+        ).boot_wall_ns
+        processes, whole = netflow_owners.list_processes(vmlinux)
+        off_the_list = netflow_owners.processes_off_the_list(self, processes)
+        if netflow_owners.zombie_state(vmlinux) is None:
             vollog.warning(
                 "Zombies (processes that have exited and not been collected) "
                 "cannot be told apart on this kernel: its names for task states "
@@ -229,7 +231,7 @@ class ProcIO(plugins.PluginInterface):
             ppid = int(parent.tgid) if parent and parent.is_readable() else None
             if ppid is None:
                 unknown_parent.append(pid)
-            start_time = netflow.process_start(task, boot_ns)
+            start_time = netflow_owners.process_start(task, boot_ns)
             if start_time is None:
                 unknown_start.append(pid)
             if socket_totals is None:
@@ -242,7 +244,7 @@ class ProcIO(plugins.PluginInterface):
                     pid,
                     shown(ppid),
                     utility.array_to_string(task.comm),
-                    shown(netflow.has_exited(task)),
+                    shown(netflow_owners.has_exited(task)),
                     shown(start_time),
                     shown(threads),
                     *(shown(total[name]) for name in IOAC_FIELDS),
@@ -250,7 +252,7 @@ class ProcIO(plugins.PluginInterface):
                     *(shown(value) for value in sockets),
                 ),
             )
-        netflow.warn_of_processes_off_the_list(off_the_list)
+        netflow_owners.warn_of_processes_off_the_list(off_the_list)
         if not whole:
             vollog.warning(
                 "Some processes could not be read from the image (the kernel's list "
@@ -262,7 +264,7 @@ class ProcIO(plugins.PluginInterface):
                 "The parents of %d process(es) could not be read from the image "
                 "(PID %s): their PPID is shown as N/A.",
                 len(unknown_parent),
-                netflow.pid_list(unknown_parent),
+                netflow_owners.pid_list(unknown_parent),
             )
         if unread_io:
             vollog.warning(
@@ -270,14 +272,14 @@ class ProcIO(plugins.PluginInterface):
                 "the image (PID %s): their thread count and I/O totals are shown "
                 "as N/A.",
                 len(unread_io),
-                netflow.pid_list(unread_io),
+                netflow_owners.pid_list(unread_io),
             )
         if unknown_start:
             vollog.warning(
                 "The start times of %d process(es) could not be worked out (PID %s; "
                 "shown as N/A): %s",
                 len(unknown_start),
-                netflow.pid_list(unknown_start),
+                netflow_owners.pid_list(unknown_start),
                 (
                     "the kernel's clock could not be read from the image"
                     if boot_ns is None

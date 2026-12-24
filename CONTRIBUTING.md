@@ -22,20 +22,22 @@ to share it privately can be arranged.
 
 ## Finding your way around the code
 
-`NetFlow.collect()` in `plugin/linux/netflow.py` runs every step:
+The files are in `plugin/linux`. The two plugins:
 
-| Step | Where |
+| File | What it does |
 |---|---|
-| Find what each process holds | `_walk_fd_tables()`, `RingFiles`, `UnixQueues` |
-| Find the rest of the live ones | `_walk_established_hash()`, `_walk_listening_hash()` |
-| Name less obvious holders | `SocketMappings`, `SocketWaiters`, `AioContexts`, `IoWorkers`, `ThreadStacks` |
-| Find closed ones (`--scan`) | `_scan_physical()`, `PointerScanner` |
-| Turn bytes into values | `SockDecoder`, `StructReader`; one `Flow` for each connection |
-| Turn stamps into dates | `KernelClock`; `IsnClock` and `SynCookies` for opening times |
-| Decide the status | `_classify()` |
+| `netflow.py` | `linux.netflow`: runs the steps (`NetFlow.collect()`), decides each status, prints the rows |
+| `procio.py` | `linux.procio` |
 
-`linux.procio` (`plugin/linux/procio.py`) takes its TCP totals from
-`NetFlow.owned_sockets()`.
+The parts `linux.netflow` is made of:
+
+| File | What it does |
+|---|---|
+| `netflow_sockets.py` | Turns the bytes of a TCP socket into a `Flow`, one for each connection |
+| `netflow_owners.py` | Finds the processes that hold a socket |
+| `netflow_search.py` | Walks the kernel's tables, and searches memory for closed connections (`--scan`) |
+| `netflow_dating.py` | Works out when a connection was opened, established and last used |
+| `netflow_clocks.py` | Turns the kernel's clocks and sequence numbers into dates |
 
 ## Making a change
 
