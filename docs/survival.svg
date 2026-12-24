@@ -3,7 +3,7 @@
 <rect x="0.5" y="0.5" width="930" height="309" rx="10" fill="#0d1117" stroke="#30363d"/>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace" font-size="13">
 <text x="22.0" y="32" fill="#7d8590">New connections since</text>
-<text x="236.0" y="32" fill="#7d8590">Closed connections recovered (three runs)</text>
+<text x="236.0" y="32" fill="#7d8590">Closed connections still found in memory, in three runs</text>
 <text x="22.0" y="90" fill="#e6edf3">none</text>
 <rect x="236.0" y="70" width="504.0" height="7" rx="2" fill="#3fb950"/>
 <rect x="236.0" y="80" width="504.0" height="7" rx="2" fill="#3fb950"/>

@@ -56,8 +56,10 @@ The connections in the image above, laid out in time:
 
 <img src="docs/timeline.svg" alt="Timeline of the staged intrusion: a control link held by the fake rsyslogd from 22:07:53, a first upload that ended at 22:08:44, a second upload by rsync that started then and was still sending at capture, and three short harmless health checks" width="100%">
 
-The first upload ended before the capture, so its own byte count is gone. The
-process that sent it still shows 43 MB written in `linux.procio`: the 21.7 MB
+The orange connections had already closed, so tools on the running machine no
+longer list them. `--scan` finds what is left of them in memory.
+
+The first upload's own byte count is gone. The process that sent it still shows 43 MB written in `linux.procio`: the 21.7 MB
 file it staged, and the same 21.7 MB sent.
 
 ## How it works
