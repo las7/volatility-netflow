@@ -8,7 +8,7 @@ use.
 
 ## [Unreleased]
 
-First public release: `linux.netflow` 4.10.0 and `linux.procio` 1.2.0.
+First public release: `linux.netflow` 4.11.0 and `linux.procio` 1.2.0.
 
 ### `linux.netflow`
 
@@ -35,7 +35,8 @@ First public release: `linux.netflow` 4.10.0 and `linux.procio` 1.2.0.
   SYN cookies.
 - User, cgroup v2 path and network namespace of every socket; Multipath TCP
   subflows and SMC sockets under their parent.
-- Events for `timeliner`.
+- Events for `timeliner`, closed connections included.
+- `--brief` for the 14 columns to read first.
 
 ### `linux.procio`
 

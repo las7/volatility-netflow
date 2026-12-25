@@ -4,8 +4,9 @@ The kernel facts the plugins rely on, with where each was checked. "Source"
 means read in the kernel tree at the tags v4.19, v5.4, v5.15, v6.1, v6.8,
 v6.12 and v7.3 (file and function given, line numbers are v6.8). "Measured"
 means confirmed on a running guest by the ground-truth tests
-(`test-report.md`). Statements not marked either way are from the literature
-review and carry its marking (`literature.md`).
+(`test-report.md`), whose images are not in this repository. Statements not
+marked either way are from the literature review and carry its marking
+(`literature.md`).
 
 ## 1. Objects
 
@@ -38,7 +39,7 @@ Nesting of the full socket, each at offset 0 of the next:
 | Hash linkage | `skc_nulls_node` | Offset only, to walk the chains of ehash and the listening hash |
 | Flags | `skc_flags` (≥ 4.4), `sock.sk_flags` | Bit 0 is `SOCK_DEAD` (orphaned) |
 | Type, protocol | `sk_type`, `sk_protocol` | Bitfields of one `unsigned int` before 5.6, plain `u16` after |
-| Owner | `sk_socket`, `sk_uid.val` (≥ 4.10), `sk_cgrp_data` (≥ 4.5) | |
+| Owner | `sk_socket`, `sk_uid.val` (≥ 4.10), `sk_cgrp_data` (≥ 4.5) | Before 4.10 the user is `socket_alloc.vfs_inode.i_uid`, before 4.11 the kernel's own socket is one whose `socket.file` is NULL (section 6) |
 | Counters | `bytes_sent`, `bytes_acked`, `bytes_received`, `bytes_retrans`, `segs_in`, `segs_out`, `data_segs_in`, `data_segs_out` | Versions in section 2 |
 | Times | `lsndtime`, `rcv_tstamp`, `icsk_ack.lrcvtime`, `tcp_mstamp` | Section 4 |
 | Queues | `write_seq`, `snd_una`, `rcv_nxt`, `copied_seq` | Unacked = `write_seq − snd_una` (ss's Send-Q, `tcp_diag_get_info()`), less `max_window + 2` after an abortive close (section 5.3); unread = `rcv_nxt − copied_seq` (ss's Recv-Q). A SYN or FIN takes a sequence number and counts one in both, as in `bytes_acked` and `bytes_received`: `tcp_send_fin()` moves `write_seq` past this side's FIN, `tcp_recvmsg()` moves `copied_seq` past the received one only when the program reads the end of the stream. In CLOSE (after a reset or timeout, and in every freed socket) nothing left tells whether one is in a gap (`tcp_done()` sets `sk_shutdown` whole) |
@@ -186,8 +187,9 @@ descriptor D), and follows what a waiting file holds in turn: a Unix
 socket's own waiting files (`D<I<J`), a ring's table (`D<I:S`; from 6.7, and
 in stable updates, `scm_fp_copy()` refuses to send a ring). Sockets can
 wait at each other, or one at itself; the kernel's collector of such files
-(`unix_gc()`) frees those no process can reach, and the plugin follows each
-file once on a path. A socket waiting where no process holds the receiving
+(`unix_gc()`) frees those no process can reach. They can wait so in more ways
+than could be listed, so the plugin looks into each file once for a descriptor
+table, and once for a registered ring. A socket waiting where no process holds the receiving
 socket is UNOWNED.
 
 From 4.18 a program can also map a TCP socket into its memory (`mmap`:
@@ -212,7 +214,14 @@ Walking every process's mappings instead, as `lsof` does, took 1.4 s for
 
 `tcp_hashinfo.ehash` is an array of `ehash_mask + 1` buckets, each the head of
 an `hlist_nulls` chain through `skc_nulls_node`. A chain ends with an odd
-value rather than NULL. Before 3.13 a bucket has a second head (`twchain`)
+value rather than NULL, `bucket << 1 | 1`. An entry freed and used again can
+lead a reader into another bucket's chain, so the kernel's lookups check that
+the chain they followed ends in the bucket it began in
+(`__inet_lookup_established()`, v6.8); in an image copied from a running
+machine the plugin does the same, and counts a chain that does not as broken
+off. Only a connection whose own bucket (`skc_hash & ehash_mask`) is that
+chain's can then be in what was lost: the others are still checked against the
+table (UNLINKED). Before 3.13 a bucket has a second head (`twchain`)
 for time-wait sockets; the plugin treats every pointer-sized word of a bucket
 as a head. From 6.1 a network namespace can have its own table
 (`net.ipv4.tcp_death_row.hashinfo`); the plugin walks the global one and every
@@ -243,7 +252,7 @@ kernels), from 4.16 a count, and last the head of its chain: an
 `hlist_nulls_head` through `skc_nulls_node` until 4.6 and from 5.5, an
 `hlist_head` through `skc_node` from 4.7 to 5.4, and a union of the two in
 some stable kernels (4.9, Ubuntu's 4.15). The two nodes share one place in
-`sock_common`, and the head is the bucket's last member in all 144 symbol
+`sock_common`, and the head is the bucket's last member in all 157 symbol
 files of the test set, so one walk serves every kernel. The plugin reads
 only the head: on 64-bit the lock and count share a word that can look like
 a pointer.
@@ -253,7 +262,7 @@ process can lead to: sunrpc's server sockets (an NFS server's, an NFSv4.0
 client's callback service) are made with the kernel's mark (section 6), so it
 is KERNEL. Measured: the callback service, two listeners
 no process holds, is KERNEL on 4.15 (32-bit x86), 4.19, 5.4, Red Hat's
-5.14, 5.15, 6.8 (AArch64) and 7.3, and UNOWNED on Red Hat's 3.10; every
+3.10 and 5.14, 5.15, 6.8 (AArch64) and 7.3; every
 listener `ss -tlnp` shows is listed, held by the same processes.
 
 ### 3.2b A listener's queue of requests (before 4.4)
@@ -262,7 +271,7 @@ Before 4.4 a request waits at its listener: `icsk_accept_queue.listen_opt`
 points to a `listen_sock`, whose `syn_table` (its last member,
 `nr_table_entries` pointers) holds chains of `request_sock` through
 `dl_next`, a pointer to the next request itself. The plugin walks the queue
-of every listener it found (all are in the listening hash). In all 23 symbol
+of every listener it found (all are in the listening hash). In all 24 symbol
 files of the test set before 4.4 the types are there, and in none from 4.4,
 which turns the walk off.
 
@@ -294,9 +303,8 @@ is the module's too, so they cannot be recognised (see SYN cookies below).
 Measured with symbol files cut of the 15 symbols `net/ipv6` and Multipath
 TCP's IPv6 part (which needs IPv6 built in) define:
 the same rows as with the whole file, through the tables and with `--scan`,
-on 6.8 x86-64 (`cookie-noble`: 48 and 2,126 rows, 24 and 39 IPv6;
-`m-noble`), 6.8 arm64 (`avml-arm64`) and Red Hat's 3.10 (`m-centos7`). In
-`cookie-noble`, whose namespace accepted 12 connections from cookies, 6 of
+on 6.8 x86-64 (two images, one of them with 48 and 2,126 rows, 24 and 39 of
+them IPv6), 6.8 arm64 and Red Hat's 3.10. In the first, whose namespace accepted 12 connections from cookies, 6 of
 them IPv6, the 18 IPv6 connections with an opening time lose it, and
 nothing else changes; elsewhere nothing changes. Without the list, every
 IPv6 row was missing.
@@ -402,9 +410,13 @@ monotonic.
 ### 4.3 Jiffies
 
 `jiffies_64` starts at `INITIAL_JIFFIES = 2³² − 300·HZ` and advances with
-monotonic time, so `HZ` is the candidate among 100, 250, 300 and 1000 for
-which `2³² − 300·HZ + mono·HZ` matches the counter. `tick_nsec` is used as a
-cross-check where present.
+monotonic time. `HZ` is a build option, but the clock source that counts
+ticks, `clocksource_jiffies`, holds the length of one (`mult >> shift`, in
+nanoseconds), so `HZ` is 10⁹ over that. All 157 symbol files of the test set
+have it. Where its page is not in the image, `HZ` is the candidate among 100,
+250, 300 and 1000 for which `2³² − 300·HZ + mono·HZ` matches the counter; that
+alone would not do, as five minutes after start-up every candidate gives the
+same count.
 
 A tick lasts `TICK_NSEC`, (10⁹ + HZ/2)/HZ ns (`include/linux/jiffies.h`):
 the kernel counts one for each such length of its monotonic clock
@@ -509,7 +521,7 @@ goes idle after a tick began and before the kernel counted it (the
 timekeeping CPU's tick interrupt delayed, as a virtual machine's can be)
 pairs the count with a time in the next tick, and every tick is dated one
 late. Sockets show that (below), and the anchor is moved back by whole
-ticks: on noble-r4 and stall-noble, one tick (measured: a tick event half a
+ticks: on two 6.8 images, one tick (measured: a tick event half a
 tick and 0.91 ticks after its socket's last activity before the move). The plugin stores the result as a correction to the
 `jiffies_64` anchor. Measured on paused guests of kernels 3.10 to 7.3 the
 correction is within one tick of zero; on the live captures it equals the
@@ -529,7 +541,7 @@ set no tick stamp (a delayed ACK, 40 ms or more after the last packet; a
 keepalive probe). Three sockets above it show every tick dated late by at
 least the third one's excess (the tick counter copied before the clock; the
 timekeeper's reading, taken when the kernel handled the tick, microseconds
-after it began: 13 µs on held2-stonking; or a per-CPU record taken while a
+after it began: 13 µs on one 7.3 image; or a per-CPU record taken while a
 tick was not yet counted), and the anchor is moved back by that (by whole
 ticks for a per-CPU anchor, which lies on the grid). Sockets agreeing within two ticks of it confirm the anchor. Sockets
 agreeing below it do not tell a tick counter copied after the clock from
@@ -539,7 +551,7 @@ Where the kernel counts a tick late, an event in the delay is stamped with
 the tick before, and dated up to the delay before it happened. Measured
 against the connect() calls of the clock-step test (HZ
 1000): exact handshake times up to 2.6 ms more than a tick before the call
-began (step-none-noble; 0.9 ms on step-suspend-noble).
+began (0.9 ms in the run with a suspension).
 
 Where nothing ties the ticks (no idle CPU, and the sockets confirm nothing,
 on 3 of the 46 lab images, all paused machines), the plugin warns, and calls
@@ -572,17 +584,9 @@ anywhere. Sockets copied later hold stamps that are newer than "now", by up
 to the time the copy took: 71 s in the FCSC 2020 image (1.3 GB), 137 s in the
 slow-capture test on 3.10.
 
-Such a stamp is right; three shortcuts that assumed otherwise were not:
-
-- `tcp_mstamp` later than "now" gave a negative idle time, which was clamped
-  to zero. The loop that adds whole wraps to a tick stamp "until it is not
-  later than the last activity" then added one wrap (49.7 days at HZ 1000) to
-  any tick stamp more than a few seconds ahead of "now".
-- `tcp_mstamp` more than 60 s ahead of "now" was treated as damaged.
-- Without `tcp_mstamp`, a tick stamp up to 600 s ahead of the counter was
-  taken at face value, anything beyond as a wrapped old stamp.
-
-The plugin now measures how far the copy ran on: over the sockets reached
+Such a stamp is right, and must not be taken for a damaged or a wrapped one:
+that would date it a whole wrap (49.7 days at HZ 1000) too early. So the plugin
+measures how far the copy ran on: over the sockets reached
 through the kernel's tables (those are real objects, not remnants), the
 largest amount by which `tcp_mstamp` (or, before 4.13, a tick stamp) lies
 after "now". That is a lower bound of the copy time, accepted up to 24 h
@@ -596,11 +600,11 @@ once more during the copy): every one of the 600 endpoints shown in exactly
 one of its two true states with that state's times, and the reported copy
 time within 1 s of the true one:
 
-| Kernel | Copy ran on past the clock | Reported | Failures, this code | Failures, code before |
-|---|---|---|---|---|
-| 6.8 | 128.6 s | 129.0 s | 0 | 762 (stamps 49.7 days early) |
-| 3.10 | 137.4 s | 137.0 s | 0 | 0 (within its 600 s window) |
-| 3.10 | 646.3 s | 646.0 s | 0 | 1286 |
+| Kernel | Copy ran on past the clock | Reported | Failures |
+|---|---|---|---|
+| 6.8 | 128.6 s | 129.0 s | 0 |
+| 3.10 | 137.4 s | 137.0 s | 0 |
+| 3.10 | 646.3 s | 646.0 s | 0 |
 
 ### 4.8 The initial sequence number as a clock
 
@@ -757,8 +761,8 @@ non-zero `sk_max_ack_backlog` on a socket that neither listens nor was made
 by accepting (only `listen()` sets it, and accepting copies it); and for a
 socket made by accepting that left its listener's port: connect makes the
 `inet_bind_bucket` of a port it chooses with `fastreuse` -1, where a child
-shares its listener's (0 or 1, set by binding; a bucket a listener holds
-is no sign), and `bind()` to a named port sets `SOCK_BINDPORT_LOCK`, which
+shares its listener's (0: `listen()` asks for the port again, in state
+LISTEN, which sets it), and `bind()` to a named port sets `SOCK_BINDPORT_LOCK`, which
 `sk_clone_lock` clears in a child. Before 6.6 `bind()` to port 0 leaves
 neither. A contradiction then shows where the handshake time is known (the
 chance of passing by accident is the limit divided by the period, about 1 in
@@ -829,13 +833,13 @@ the change, both endpoints of each):
 
 | Change | Reported size | Reported window | Openings before the change | After |
 |---|---|---|---|---|
-| clock set forward 100.0 s | forward 97.004 to 100.004 s | 7.1 s, holds the change | 12 withheld | 12 exact, right |
-| clock set back 40.0 s | back 39.998 to 43.008 s | 7.2 s, holds the change | 12 withheld | 12 exact, right |
+| clock set forward 100.0 s | forward 96.861 to 100.004 s | 7.2 s, holds the change | 12 withheld | 12 exact, right |
+| clock set back 40.0 s | back 39.998 to 43.150 s | 7.3 s, holds the change | 12 withheld | 12 exact, right |
 | none | nothing | | 12 exact, right | 12 exact, right |
-| suspended 41 s | forward 37.993 to 41.003 s, "matches the 41 s the machine spent suspended" | 10.8 s, holds the resume | 12 withheld | 12 exact, right |
+| suspended 41 s | forward 37.850 to 41.003 s, "matches the 41 s the machine spent suspended" | 11.0 s, holds the resume | 12 withheld | 12 exact, right |
 
-On the lab image `noble-r4` (`--all --scan`) three freed, unanswered IPv6
-attempts from just after start-up disagree by 221.4 to 224.4 s; the kernel
+On another 6.8 image (`--all --scan`) three freed, unanswered IPv6
+attempts from just after start-up disagree by 221.3 to 224.4 s; the kernel
 counted 22 settings of the clock in that machine's life (3 to 7 from
 start-up alone on the lab machines).
 
@@ -894,9 +898,9 @@ kernel has one CPU or `CONFIG_FORCE_NR_CPUS` (6.2; `include/linux/
 cpumask.h`, v6.8). From 6.9 a
 cookie a BPF program checks (`cookie_bpf_check()`) is not counted, and is
 recognised only if made with the kernel's own function; otherwise its
-connection is dated as an ordinary one. Measured: 12 in `cookie-noble`
-(6.8) and `cookie-centos7` (Red Hat's 3.10), the 12 recognised in each; 0
-in each of `m-noble`'s three namespaces.
+connection is dated as an ordinary one. Measured: 12 in the
+cookie tests on 6.8 and on Red Hat's 3.10, the 12 recognised in each; 0 in
+each of the three namespaces of a 6.8 guest that sent no cookies.
 
 A socket accepted from a cookie keeps both starting numbers in the
 difference of its counters: its own is `snd_una - bytes_acked - 1`, the
@@ -1049,7 +1053,8 @@ Four rules separate them:
   places, two at a page's end after the canary; without the rule those two
   were shown as COPY.
 - **Identity.** The established hash cannot hold two objects with the same
-  namespace, addresses and ports, and holds every referenced socket past
+  namespace, addresses, ports and bound interface (`sk_bound_dev_if`: two
+  link-local neighbours, or two VRFs, can share the rest), and holds every referenced socket past
   LISTEN and before CLOSE, time-wait entry and request; such an object that
   duplicates one of them reached through the tables is a copy. Listeners
   (`SO_REUSEPORT`) and closed or unbound sockets are not in it and can share
@@ -1069,14 +1074,14 @@ Four rules separate them:
   struct socket of the socket they copy; in the Debian 12 capture (6.1) the
   struct socket of both subflows of its Multipath TCP connection holds the
   Multipath TCP socket. A released struct socket names no sock
-  (`inet_release()` clears its `sk` before closing the socket, and the close
-  takes every sock off it: `sock_orphan()`, and `__mptcp_close()` for the
+  (`inet_release()` clears its `sk`, before closing the socket or from 5.15
+  after, and the close takes every sock off it: `sock_orphan()`, and `__mptcp_close()` for the
   subflows), so a scanned socket naming one is a copy made while the
-  connection was open. Measured: on cookie-noble (and the four clock-step
+  connection was open. Measured: on the 6.8 cookie test (and the four clock-step
   images of the same guest) two whole sockets out of every table, ESTABLISHED
   with a reference count of 1, name struct sockets whose `sk` and `file` are
   0, and lie in pages that are neither slab nor file pages; two more on
-  cookie-centos7 (3.10) name released struct sockets.
+  the 3.10 cookie test name released struct sockets.
 - **Content.** Two scanned objects equal in identity, counters and all time
   stamps are one object seen twice.
 
@@ -1084,7 +1089,7 @@ About one copy in 300 lands on the grid by chance (in two AVML captures,
 four listeners and closed sockets among 1,640 copies), which is what the
 other rules are for.
 
-A fourth check guards against torn remnants. A `tcp_sock` is larger than
+A fifth check guards against torn remnants. A `tcp_sock` is larger than
 half a page, and a copy in the page cache continues in whatever page is
 physically next, so its tail can be unrelated memory. Measured once: a remnant
 with correct addresses and a kernel pointer in `bytes_acked`. A scanned full
@@ -1182,6 +1187,8 @@ unaccepted child dropped by its listener (`inet_child_forget()`), and
 | `skc_daddr`, `inet_sport`, all time stamps | kept | kept | kept |
 | `write_seq` | `+ max_window + 2` | same | same |
 
+The plugin shows a counter left at 0 so as N/A.
+
 It also empties the write queue. `write_seq - snd_una` then counts what was
 outstanding plus `max_window + 2` (`max_window` is kept), so Unacked Bytes
 takes that off: what was outstanding when the connection was cut off
@@ -1228,7 +1235,13 @@ and is not told apart.
   accepted connection is a copy of its listener (`sk_clone_lock()`), and
   accepting it sets `sk_uid` again from the new socket's inode, made by the
   accepting task (`sock_graft()` from 4.10, `sk_set_socket()` in 7.3); one
-  never accepted keeps the listener's. `sk_cgrp_data` is the listener's
+  never accepted keeps the listener's. Before 4.10 the inode alone has it:
+  `sock_alloc()` sets `i_uid` to the caller's fsuid, and `sock_i_uid()`,
+  which `ss` and `/proc/net/tcp` show, reads it there (v3.2, v4.9
+  `net/socket.c`, `net/core/sock.c`). A socket not accepted yet, or closed by
+  its program, has no inode, and `ss` shows 0 for it; the plugin shows N/A.
+  Measured: on 11 images from 4.15 to 7.3, all 347 sockets with an inode have
+  the same user in both places. `sk_cgrp_data` is the listener's
   (`cgroup_sk_clone()`; 6.8) and is not set again.
 - `sk_cgrp_data` (≥ 4.5) holds a pointer to the cgroup in the default (v2)
   hierarchy. Before 5.15 it is a tagged union (`val`): with the low bit set
@@ -1256,10 +1269,17 @@ and is not told apart.
   of the kernel's listener, and accepting it sets the mark to the caller's
   (`mptcp_stream_accept()`, v6.8 `net/mptcp/protocol.c`), so one a program
   accepted is the program's. A connection with the
-  mark that no process holds is KERNEL. Measured: an NFS
+  mark that no process holds is KERNEL. Before 4.11 there is no mark, and
+  `socket.file` tells: `sock_alloc_file()` sets it for a program's socket
+  before the program gets its descriptor, or accepts on it, and only
+  releasing the socket clears it; a socket the kernel makes has none (v3.10,
+  v4.9 `net/socket.c`). From 4.11 the mark is read instead: Multipath TCP's
+  subflows carry it and have a file (measured, 4.18 to 7.3). Measured: an NFS
   mount's connection to a server that never answers is KERNEL, with no
-  owner, on 4.15 (32-bit x86), Red Hat's 5.14, 5.15, 6.8 (AArch64) and 7.3,
-  and UNOWNED on Red Hat's 3.10; `ss -p` names no process for it either.
+  owner, on Red Hat's 3.10 and 5.14, 4.15 (32-bit x86), 5.15, 6.8 (AArch64)
+  and 7.3; `ss -p` names no process for it either. In eight images without
+  such a mount, 3.2 to 4.4, all 304 sockets with a `struct socket` have a
+  file, two that no process holds among them.
   `sk_net_refcnt`, which `sk_alloc()`
   sets to `!kern` from 4.2, is no such mark: Multipath TCP sets it to 1 on
   its subflows (v6.8), and 7.3's `sk_net_refcnt_upgrade()` does so for
@@ -1291,10 +1311,10 @@ and is not told apart.
   stack's size: `init_stack`'s length, else `sizeof(union thread_union)`):
   also as `struct fd`, flags in its low bits; and from 6.5, where
   `splice_to_socket()` takes the socket at the start, the socket too
-  (volshell: held5-stonking 7.3, the file and the socket; held5-xenial
-  4.4 and held6-jammy 5.15, the file alone). That part also holds
-  addresses earlier calls left, of records since freed: on a hole-punched
-  copy of held-stonking, chronyd's stack held a socket python3 holds (a
+  (seen with volshell: on 7.3 the file and the socket; on 4.4 and 5.15 the
+  file alone). That part also holds
+  addresses earlier calls left, of records since freed: on a copy of a
+  7.3 image with a page left out, chronyd's stack held a socket python3 holds (a
   saved register, its own closed socket's record reused). Over the sockets
   of 87 images whose holders are known, a thread of a process holding no
   such socket had one of its three records (sock, socket, file; each from
@@ -1341,10 +1361,28 @@ and `signal_struct.ioac` (per process).
   ring buffer; the plugin does not read it.
 - **The opening time before 4.1**, except for attempts still unanswered: the
   byte counter it is computed from does not exist.
-- **SYN cookies on 32-bit kernels before 3.13**, whose cookie counter is the
-  32-bit tick count (`jiffies / (HZ * 60)`), which differs from the 64-bit
-  one five minutes after start. The plugin uses the 64-bit count and so
-  misses them there.
+- **Byte counts before 4.1, and Bytes Sent before 4.19.** The sequence
+  numbers are there (`snd_una`, `rcv_nxt`), but not the ones they started
+  from. What else the socket holds gives no figure worth showing:
+  - `snd_una - snd_sml` (`snd_sml`: the end of the last segment sent short of
+    full size, at first the starting number) and `rcv_nxt - snd_wl1`
+    (`snd_wl1`: the start of the last segment that updated the send window)
+    are lower bounds. Measured against the real counters on 17 images, they
+    are never too high and say next to nothing: 0 bytes sent for all 1,882
+    closed connections that had sent 1,000 or more and 0 received for 1,860
+    of 1,871, as the FIN moves both; and 158 received for an open one that
+    had received 20,971,520.
+  - The starting number is a clock reading plus a keyed hash (4.8), so an
+    opening time gives it back: off by 15.6 KB for each millisecond the time
+    is off, 62 KB for a tick at HZ 250, and the count modulo 4 GiB.
+  - The handshake's request record holds both starting numbers, but freed
+    ones are recognised only from 4.4.
+  - Bytes Sent less Bytes Retrans is Bytes Acked plus what is in flight, give
+    or take the SYN and FIN (all 839 connections with whole counters on ten
+    images from 4.18 to 7.3), so before 4.19 only the size of the repeats is
+    lost.
+- **SYN cookies before 4.1** (but for Red Hat's 3.10): telling one takes the
+  connection's starting numbers, and so the byte counts.
 - UDP, SCTP and QUIC have no comparable per-association counters in the
   socket.
 - Listeners are shown only with `--all` (all of them: the listening hash,

@@ -19,7 +19,6 @@ import types
 from typing import (
     Callable,
     Dict,
-    FrozenSet,
     Iterable,
     List,
     Mapping,
@@ -29,6 +28,7 @@ from typing import (
     Tuple,
     Union,
 )
+from urllib import parse
 
 from volatility3.framework import exceptions, objects
 from volatility3.framework.interfaces import plugins
@@ -44,6 +44,7 @@ from volatility3.plugins.linux.netflow_sockets import (
     TCP_LISTEN,
     member_offset,
     read_symbol_int,
+    symbol_size,
     unpack_words,
     vollog,
 )
@@ -103,7 +104,7 @@ def escaped_name(name: str) -> str:
         (
             character
             if character.isprintable() and character not in "%,/"
-            else "".join(f"%{byte:02X}" for byte in character.encode())
+            else parse.quote(character, safe="")
         )
         for character in name
     )
@@ -176,15 +177,11 @@ def holding_threads(process) -> Tuple[list, bool]:
     return [thread for thread in threads if thread.tgid == process.tgid], whole
 
 
-def descriptor_tables(threads: list) -> list:
-    """The tables of open files these threads hold, each once, in order.
+def descriptor_tables(threads: list) -> Dict[int, object]:
+    """The tables of open files these threads hold, by address, in order.
     Threads share one table unless one was made without CLONE_FILES or has
     unshared it since.  None for a thread that has exited."""
-    tables = {}
-    for thread in threads:
-        if thread.files:
-            tables.setdefault(int(thread.files), thread.files)
-    return list(tables.values())
+    return {int(thread.files): thread.files for thread in threads if thread.files}
 
 
 def zombie_state(vmlinux) -> Optional[int]:
@@ -239,12 +236,13 @@ def processes_off_the_list(plugin: plugins.PluginInterface, listed: list) -> lis
         context, config_path = plugin.context, plugin.config_path
         if table.version[0] != 1 or table.unsatisfied(context, config_path):
             return []
-        listed_pids = {int(task.tgid) for task in listed}
-        found = [
-            task
-            for task in table(context, config_path).get_tasks()
-            if task.pid == task.tgid and int(task.tgid) not in listed_pids
-        ]
+        # (by where its record lies: a rootkit can write another's ID in it)
+        seen = {task.vol.offset for task in listed}
+        found = []
+        for task in table(context, config_path).get_tasks():
+            if task.pid == task.tgid and task.vol.offset not in seen:
+                seen.add(task.vol.offset)
+                found.append(task)
     except (ImportError, exceptions.VolatilityException, *READ_ERRORS) as error:
         vollog.debug("The table of process IDs could not be read: %s", error)
         return []
@@ -256,10 +254,10 @@ def warn_of_processes_off_the_list(processes: list) -> None:
     if processes:
         vollog.warning(
             "%d process(es) are in the kernel's table of process IDs but not in its "
-            "list of processes (PID %s): taken off the list, as a rootkit hides a "
-            "process, or, in an image copied from a running machine, starting or "
-            "ending as it was copied. They are shown as the others are "
-            "(linux.pslist does not list them).",
+            "list of processes (PID %s). They are shown like any other, but "
+            "linux.pslist does not list them. A rootkit can hide a process so, but "
+            "an image copied from a running machine can also catch one starting or "
+            "ending.",
             len(processes),
             pid_list(int(task.tgid) for task in processes),
         )
@@ -310,6 +308,9 @@ class PointerReader:
     pages not in the image, and how many bytes those were) and masked as
     the framework masks addresses (``mask``, the kernel layer's)."""
 
+    # what this kernel's symbols lack, where a reader does without it
+    missing: Union[None, str, exceptions.SymbolError] = None
+
     def __init__(
         self,
         context,
@@ -321,6 +322,11 @@ class PointerReader:
         self._kernel = context, vmlinux  # (what _struct and _offset read)
         self._pointer_size = vmlinux.get_type("pointer").size
         self._byteorder, self._mask, self._read = byteorder, mask, read
+        self._set_up(vmlinux)
+
+    def _set_up(self, vmlinux) -> None:
+        """Finds where the members a subclass reads lie in this kernel."""
+        raise NotImplementedError
 
     def _struct(
         self, type_name: str, fields: Dict[str, Tuple], lacking: str = ""
@@ -366,9 +372,8 @@ class RingFiles(PointerReader):
     MOST = 1 << 20  # IORING_MAX_FIXED_FILES at its largest (5.19 on)
     REGISTERED = 16  # IO_RINGFD_REG_MAX
 
-    def __init__(self, context, vmlinux, byteorder: str, mask: int, read) -> None:
+    def _set_up(self, vmlinux) -> None:
         """Raises SymbolError where the kernel has no io_uring types."""
-        super().__init__(context, vmlinux, byteorder, mask, read)
         self._ctx = self._struct("io_ring_ctx", _RING_FIELDS)
         self._count, self._via, self._node_file = "count", None, None
         self._nested = False
@@ -450,9 +455,8 @@ class RingFiles(PointerReader):
     def registered(self, task: int) -> Tuple[List[Tuple[int, int]], bool]:
         """``(number, ring's file address)`` for each ring the thread whose
         task_struct is at ``task`` has registered, and whether they could be
-        read; none before 5.18.  The 16 of them
-        (IO_RINGFD_REG_MAX) are in ``io_uring_task``, or in 5.18 and 5.19 in
-        an array it points at."""
+        read; none before 5.18.  They are in ``io_uring_task``, or in 5.18
+        and 5.19 in an array it points at."""
         if self._registered is None:
             return [], True
         member, (low, high) = self._registered
@@ -480,10 +484,9 @@ class UnixQueues(PointerReader):
     MOST_FILES = 253  # SCM_MAX_FD
     MOST_MESSAGES = 1 << 20
 
-    def __init__(self, context, vmlinux, byteorder: str, mask: int, read) -> None:
+    def _set_up(self, vmlinux) -> None:
         """Where the kernel's symbols lack the types of its messages,
         ``missing`` says why, and a Unix socket's files are not known."""
-        super().__init__(context, vmlinux, byteorder, mask, read)
         # (members every kernel has, so not checked)
         self._sock = self._struct(
             "sock",
@@ -494,7 +497,6 @@ class UnixQueues(PointerReader):
                 "count": ("sk_receive_queue.qlen", "u"),
             },
         )
-        self.missing: Optional[exceptions.SymbolError] = None
         try:
             self._head = self._offset("sock", "sk_receive_queue")
             self._skb = self._struct(
@@ -588,11 +590,9 @@ class SocketMappings(PointerReader):
 
     MOST = 1 << 16
 
-    def __init__(self, context, vmlinux, byteorder: str, mask: int, read) -> None:
+    def _set_up(self, vmlinux) -> None:
         """Where the kernel's symbols lack the types of its mappings,
         ``missing`` says why; none is then known."""
-        super().__init__(context, vmlinux, byteorder, mask, read)
-        self.missing: Optional[exceptions.SymbolError] = None
         self._root: Optional[int] = None  # (None: no TCP socket can be mapped)
         if not vmlinux.has_symbol("tcp_mmap"):
             return
@@ -671,17 +671,15 @@ class SocketWaiters(PointerReader):
         ("default_wake_function", "thread"),
     )
 
-    def __init__(self, context, vmlinux, byteorder: str, mask: int, read) -> None:
+    def _set_up(self, vmlinux) -> None:
         """Where the kernel's symbols lack the types of a wait queue, or of
         an io_uring request, ``missing`` says why, and what waits (or which
         ring a request is in) is not known."""
-        super().__init__(context, vmlinux, byteorder, mask, read)
         self._kinds = {
-            mask & vmlinux.get_absolute_symbol_address(name): kind
+            self._mask & vmlinux.get_absolute_symbol_address(name): kind
             for name, kind in self.WAKE
             if vmlinux.has_symbol(name)
         }
-        self.missing: Optional[exceptions.SymbolError] = None
         self._requests: Dict[str, StructReader] = {}
         try:
             self._head = self._offset("socket_wq", ("wait.head", "wait.task_list"))
@@ -781,10 +779,9 @@ class AioContexts(PointerReader):
 
     MOST = 1 << 20
 
-    def __init__(self, context, vmlinux, byteorder: str, mask: int, read) -> None:
+    def _set_up(self, vmlinux) -> None:
         """Raises SymbolError where the kernel's symbols lack these (a
         kernel without AIO)."""
-        super().__init__(context, vmlinux, byteorder, mask, read)
         self._steps = [
             self._struct(name, {"to": (member, "p")}, "no ioctx_table")
             for name, member in (("task_struct", "mm"), ("mm_struct", "ioctx_table"))
@@ -823,10 +820,9 @@ class IoWorkers(PointerReader):
 
     PF_IO_WORKER = 0x10
 
-    def __init__(self, context, vmlinux, byteorder: str, mask: int, read) -> None:
+    def _set_up(self, vmlinux) -> None:
         """Raises SymbolError where the kernel's symbols lack these (before
         5.12, or without io_uring)."""
-        super().__init__(context, vmlinux, byteorder, mask, read)
         self._task = self._struct(
             "task_struct",
             {
@@ -867,13 +863,11 @@ class ThreadStacks(PointerReader):
     A call keeps there the files and sockets it works on, also one it does not
     wait on: splice() from an empty pipe into a socket.  Addresses that earlier
     calls left are there too, so one of a socket's three objects (sock, socket,
-    file) proves nothing: over 87 images a stack held one by chance 37 times,
-    two never."""
+    file) proves nothing, and two are required (docs/kernel-notes.md, 6)."""
 
-    def __init__(self, context, vmlinux, byteorder: str, mask: int, read) -> None:
+    def _set_up(self, vmlinux) -> None:
         """Where the kernel's symbols give no stack size, or no stack or
         stack pointer of a thread, ``missing`` says so, and nothing is read."""
-        super().__init__(context, vmlinux, byteorder, mask, read)
         self.size = self._stack_size(vmlinux)
         self._task = self._struct(
             "task_struct",
@@ -883,7 +877,6 @@ class ThreadStacks(PointerReader):
             },
         )
         self._file = self._struct("socket", {"file": ("file", "p")})
-        self.missing: Optional[str] = None
         if not self.size:
             self.missing = "the size of a thread's stack"
         elif not (self._task.has("stack") and self._task.has("sp")):
@@ -892,17 +885,10 @@ class ThreadStacks(PointerReader):
     @staticmethod
     def _stack_size(vmlinux) -> Optional[int]:
         """The length of init_stack (an array), else the size of thread_union."""
-        for size in (
-            lambda: vmlinux.get_symbol("init_stack").type.size,
-            lambda: vmlinux.get_type("thread_union").size,
-        ):
-            try:
-                found = size()
-            except (exceptions.SymbolError, AttributeError):
-                continue
-            if found > 1:
-                return found
-        return None
+        sizes = [symbol_size(vmlinux, "init_stack")]
+        if vmlinux.has_type("thread_union"):
+            sizes.append(vmlinux.get_type("thread_union").size)
+        return next((size for size in sizes if size and size > 1), None)
 
     def file_of(self, socket: int) -> Optional[int]:
         """The file of the ``struct socket`` at ``socket``; None if not read."""
@@ -933,9 +919,10 @@ class OwnerFinder(KernelMemory):
 
     _ring_holders: Mapping[int, List[Owner]] = types.MappingProxyType({})
 
-    _aio: Optional[Dict[int, List[Owner]]] = None  # (see _aio_holders)
-
     _threads: Mapping[int, Tuple[int, str, int]] = types.MappingProxyType({})
+
+    # protocol descriptors of Multipath TCP sockets, by address
+    _mptcp_proto_addresses: Mapping[int, int] = types.MappingProxyType({})
 
     # processes in the table of process IDs and not in the task list
     # (processes_off_the_list), whose descriptors are walked too
@@ -956,32 +943,20 @@ class OwnerFinder(KernelMemory):
         owners: Dict[int, List[Owner]] = collections.defaultdict(list)
         self._ring_holders = collections.defaultdict(list)
         self._threads = {}
-        self._aio = None
         self.unread_fd_pids = set()
-        vmlinux = self._vmlinux
-        # (raises SymbolError if the kernel's symbols lack it)
-        self._socket_file_ops = vmlinux.get_absolute_symbol_address("socket_file_ops")
-        self._ring_file_ops, self._rings = self._ring_reader()
-        self._unix = self._unix_reader()
-        file_type = vmlinux.get_type("file")
-        self._file_f_op = file_type.relative_child_offset("f_op")
-        self._file_private_data = file_type.relative_child_offset("private_data")
+        self._set_up_file_reading()
         largest = self._largest_descriptor_table()
         tables: Dict[int, Tuple[Held, bool]] = {}
-        processes, self._process_list_whole = list_processes(vmlinux)
+        processes, self._process_list_whole = list_processes(self._vmlinux)
         self.off_the_list = processes_off_the_list(self, processes)
         for task in processes + self.off_the_list:
             pid = int(task.tgid)
             threads, complete = holding_threads(task)
             comm = utility.array_to_string(task.comm)
             held: Held = []
-            for files in descriptor_tables(threads):
-                address = int(files)
+            for address, files in descriptor_tables(threads).items():
                 if address not in tables:
-                    try:
-                        tables[address] = self._sockets_in_table(files, largest)
-                    except exceptions.InvalidAddressException:
-                        tables[address] = [], False
+                    tables[address] = self._sockets_in_table(files, largest)
                 found, whole = tables[address]
                 held += found
                 complete = complete and whole
@@ -992,14 +967,22 @@ class OwnerFinder(KernelMemory):
                 holders[address].append((pid, comm, place))
             if not task.is_kernel_thread:
                 for thread in threads:
-                    self._threads[self._norm(thread.vol.offset)] = (
-                        pid,
-                        comm,
-                        int(thread.pid),
-                    )
+                    address = self._norm(thread.vol.offset)
+                    self._threads[address] = pid, comm, int(thread.pid)
             if not (complete and whole):
                 self.unread_fd_pids.add(pid)
         return dict(owners)
+
+    def _set_up_file_reading(self) -> None:
+        """Finds what _sockets_at recognises open files by and reads them
+        with.  Raises SymbolError if the symbols lack ``socket_file_ops``."""
+        vmlinux = self._vmlinux
+        self._socket_file_ops = vmlinux.get_absolute_symbol_address("socket_file_ops")
+        self._ring_file_ops, self._rings = self._ring_reader()
+        self._unix = self._unix_reader()
+        file_type = vmlinux.get_type("file")
+        self._file_f_op = file_type.relative_child_offset("f_op")
+        self._file_private_data = file_type.relative_child_offset("private_data")
 
     def _ring_reader(self) -> Tuple[Optional[int], Optional[RingFiles]]:
         """The operations an io_uring ring's file has, and a reader of the
@@ -1012,9 +995,9 @@ class OwnerFinder(KernelMemory):
             rings = self._pointer_reader(RingFiles)
         except exceptions.SymbolError as error:
             vollog.warning(
-                "The symbol table lacks the types of io_uring's rings (%s): connections a "
-                "process holds only in a ring are not tied to it, and show as UNOWNED "
-                "(the subflows of a Multipath TCP one as KERNEL).",
+                "The symbol table lacks the types of io_uring's rings (%s). "
+                "Connections a process holds only in a ring show as UNOWNED, with no "
+                "owner (Multipath TCP subflows as KERNEL).",
                 error,
             )
             rings = None
@@ -1037,10 +1020,9 @@ class OwnerFinder(KernelMemory):
         queues = self._pointer_reader(UnixQueues)
         if queues.missing is not None:
             vollog.warning(
-                "The symbol table lacks the types of Unix sockets' messages (%s): "
-                "connections waiting in a message at a process's Unix socket are not "
-                "tied to it, and show as UNOWNED (the subflows of a Multipath TCP one "
-                "as KERNEL).",
+                "The symbol table lacks the types of Unix sockets' messages (%s). "
+                "Connections waiting in a message at a process's Unix socket show as "
+                "UNOWNED, with no owner (Multipath TCP subflows as KERNEL).",
                 queues.missing,
             )
         return queues
@@ -1057,7 +1039,7 @@ class OwnerFinder(KernelMemory):
             rings, whole = self._rings.registered(thread.vol.offset)
             complete = complete and whole
             for number, ring in rings:
-                found, whole = self._sockets_at(ring, f"r{number}")
+                found, whole = self._sockets_at(ring, f"r{number}", set())
                 held += found
                 complete = complete and whole
         return held, complete
@@ -1080,70 +1062,93 @@ class OwnerFinder(KernelMemory):
         is the most descriptors a real table can have."""
         if not files.is_readable():
             return [], False
-        # (the object at the array's start: descriptor 0's file, which is
-        # NULL in a process that closed it; the array is what counts)
-        array = files.get_fds().vol.offset
-        if not array:
-            return [], True  # no descriptor array
-        max_fds = files.get_max_fds()
+        try:
+            # (the object at the array's start: descriptor 0's file, which is
+            # NULL in a process that closed it; the array is what counts)
+            array = files.get_fds().vol.offset
+            if not array:
+                return [], True  # no descriptor array
+            max_fds = files.get_max_fds()
+        except exceptions.InvalidAddressException:
+            return [], False
         if max_fds > largest:
             return [], False  # not a real table
-        # (read as words: most entries are empty, and a large server's table
-        # has hundreds of thousands)
-        data, missing = self._read_pages(array, max_fds * self._pointer_size)
-        complete = not missing
+        # (read as words, page by page: most entries are empty, a large server's
+        # table has hundreds of thousands, and a damaged one can claim any size)
         held: Held = []
-        for fd_number, filp in enumerate(self._words(data)):
-            if filp:
-                found, read = self._sockets_at(self._norm(filp), fd_number)
-                held.extend(found)
-                complete = complete and read
+        complete, first, followed = True, 0, set()
+        for step, piece in self._pieces(array, max_fds * self._pointer_size):
+            complete = complete and piece is not None
+            for slot, filp in enumerate(self._words(piece or b"")):
+                if filp:
+                    found, read = self._sockets_at(
+                        self._norm(filp), first + slot, followed
+                    )
+                    held.extend(found)
+                    complete = complete and read
+            first += step // self._pointer_size
         return held, complete
 
     def _sockets_at(
-        self, filp: int, place: Union[int, str], within: FrozenSet[int] = frozenset()
+        self, filp: int, place: Union[int, str], followed: Set[int]
     ) -> Tuple[Held, bool]:
         """The sockets an open file gives its holder, as ``(place, sock
         address)``, and whether the records that tell are in the image: a
         socket's own, and those of the files it holds in turn, each at its
-        place within this one (see ``Owner``): the files in an io_uring
-        ring's table, the files waiting at a Unix socket.  A file already
-        on the way here (``within``) is not followed again."""
+        place within this one (see ``Owner``).  Files can hold each other in
+        loops, and in more ways than can be listed, so what one holds is
+        listed once: not again for a file in ``followed``, where the files
+        looked into are added."""
+        held: Held = []
+        complete = True
+        waiting = [(place, filp)]
+        while waiting:
+            place, filp = waiting.pop()
+            own, inner, whole = self._open_file(filp, place, filp not in followed)
+            followed.add(filp)
+            held += own
+            complete = complete and whole
+            waiting += reversed(inner)
+        return held, complete
+
+    def _open_file(
+        self, filp: int, place: Union[int, str], follow: bool
+    ) -> Tuple[Held, List[Tuple[str, int]], bool]:
+        """What one open file at ``place`` gives its holder; if ``follow``,
+        the files it holds in turn, as ``(place, file)``: those in an io_uring
+        ring's table, or waiting at a Unix socket; and whether all of that
+        could be read."""
         f_op = self._pointer_at(filp + self._file_f_op)
         if f_op is not None and f_op == self._ring_file_ops:
             ring = self._pointer_at(filp + self._file_private_data)
             if not ring:
-                return [], False
+                return [], [], False
             # (the ring itself, at "R~": a request waiting in it holds what it
             # waits on; see _credit_waiters)
             held: Held = [(f"{place}~", ring)]
-            if self._rings is None:
-                return held, False
-            files, complete = self._rings.files(ring)
-            inner = [(f"{place}:{slot}", file) for slot, file in files]
-        else:
-            socks, complete = self._socks_of_file(filp, f_op)
-            held = [(place, sock) for sock in socks]
-            waiting, whole = self._unix.waiting(socks[0]) if socks else ([], True)
-            complete = complete and whole
-            inner = [(f"{place}<{number}", file) for number, file in enumerate(waiting)]
-        within = within | {filp}
-        for inner_place, file in inner:
-            if file and file not in within:
-                found, whole = self._sockets_at(file, inner_place, within)
-                held += found
-                complete = complete and whole
-        return held, complete
+            if not follow or self._rings is None:
+                return held, [], not follow
+            files, whole = self._rings.files(ring)
+            return (
+                held,
+                [(f"{place}:{slot}", file) for slot, file in files if file],
+                whole,
+            )
+        socks, whole = self._socks_of_file(filp, f_op)
+        held = [(place, sock) for sock in socks]
+        if not follow or not socks:
+            return held, [], whole
+        files, read = self._unix.waiting(socks[0])
+        inner = [
+            (f"{place}<{number}", file) for number, file in enumerate(files) if file
+        ]
+        return held, inner, whole and read
 
     def _socks_of_file(self, filp: int, f_op: Optional[int]) -> Tuple[List[int], bool]:
         """The socks behind an open file whose operations are ``f_op``, and
         whether the records that tell are in the image: none unless the file
         is a socket; else its sock, and for a Multipath TCP socket the plain
-        TCP sockets ("subflows") that carry its traffic.
-
-        A socket file has ``socket_file_ops`` as its operations, and its
-        ``private_data`` is its ``struct socket``, whose ``sk`` is the sock.
-        """
+        TCP sockets ("subflows") that carry its traffic."""
         if f_op != self._socket_file_ops:
             return [], f_op is not None
         socket_pointer = self._pointer_at(filp + self._file_private_data)
@@ -1199,8 +1204,8 @@ class OwnerFinder(KernelMemory):
             vollog.warning(
                 "What %d process(es) hold could not be read in full from the image "
                 "(PID %s). Connections they hold may be missing, or shown without "
-                "them as owner and so with a wrong status (UNOWNED, KERNEL, "
-                "ORPHAN, PENDING, or with --scan UNLINKED).",
+                "them as owner, so a status of UNOWNED, KERNEL, ORPHAN, PENDING or "
+                "(with --scan) UNLINKED may be wrong.",
                 len(self.unread_fd_pids),
                 pid_list(self.unread_fd_pids),
             )
@@ -1226,18 +1231,14 @@ class OwnerFinder(KernelMemory):
         """Credits each socket in ``flows`` (live ones) that is mapped into
         a process's memory to that process, at "mem"; says so where whether
         one is mapped cannot be read."""
-        sockets = [
-            (flow, self._norm(flow.values["socket"]))
-            for flow in flows.values()
-            if flow.kind == "sock" and flow.values.get("socket")
-        ]
+        sockets = self._live_sockets(flows)
         if not sockets:
             return
         mappings = self._mapping_reader()
         holders: Optional[Dict[int, List[Tuple[int, str]]]] = None
         unknown: List[Flow] = []
-        for flow, socket in sockets:
-            mms, whole = mappings.mms(socket)
+        for flow in sockets:
+            mms, whole = mappings.mms(self._norm(flow.values["socket"]))
             if not whole:
                 unknown.append(flow)
             if not mms:
@@ -1246,11 +1247,13 @@ class OwnerFinder(KernelMemory):
                 holders = self._address_space_holders()  # (read once, if needed)
             mapped = {(pid, comm, "mem") for mm in mms for pid, comm in holders[mm]}
             flow.owners = sorted(set(flow.owners) | mapped, key=owner_order)
+            if whole and not all(holders[mm] for mm in mms):
+                unknown.append(flow)  # (by a process that was not read)
         if unknown:
             vollog.warning(
                 "Whether %d connection(s) are mapped into a process's memory could not "
-                "be read from the image: a process holding one only so is not named, "
-                "and the connection may show as UNOWNED. %s",
+                "be read from the image: %s. One shown as UNOWNED may be held by a "
+                "process through such a mapping alone.",
                 len(unknown),
                 examples(unknown, lambda flow: flow.ends("->")),
             )
@@ -1261,9 +1264,9 @@ class OwnerFinder(KernelMemory):
         mappings = self._pointer_reader(SocketMappings)
         if mappings.missing is not None:
             vollog.warning(
-                "The symbol table lacks the types of memory mappings (%s): connections "
-                "a process holds only in a mapping of its memory are not tied to it, "
-                "and show as UNOWNED.",
+                "The symbol table lacks the types of memory mappings (%s). "
+                "Connections a process holds only in a mapping of its memory show as "
+                "UNOWNED, with no owner.",
                 mappings.missing,
             )
         return mappings
@@ -1276,23 +1279,29 @@ class OwnerFinder(KernelMemory):
         process's address space holds none."""
         holders: Dict[int, List[Tuple[int, str]]] = collections.defaultdict(list)
         for task in list_processes(self._vmlinux)[0] + list(self.off_the_list):
-            if task.mm and not task.is_kernel_thread:
-                holders[self._norm(int(task.mm))].append(
+            if task.is_kernel_thread:
+                continue
+            # (a first thread that has exited has no memory; the others do)
+            mm = task.mm or next((t.mm for t in holding_threads(task)[0] if t.mm), None)
+            if mm:
+                holders[self._norm(int(mm))].append(
                     (int(task.tgid), utility.array_to_string(task.comm))
                 )
         return holders
 
     def _credit_waiters(self, flows: Dict[int, Flow]) -> None:
         """Credits each live socket in ``flows`` that no process otherwise
-        holds (not the kernel's own) to the processes whose io_uring request,
+        holds (of the kernel's own, only subflows of a Multipath TCP socket,
+        which share its wait queue) to the processes whose io_uring request,
         Linux AIO request or thread waits on it (see SocketWaiters): at
         ``R~`` for a request waiting in the ring at R, ``aio~`` for one in an
         AIO context, ``~T`` for thread T waiting in a call.  Says so where
         what waits on one cannot be read."""
-        unowned = self._unowned(flows)
+        unowned = self._unowned(flows) + self._unheld_subflows(flows)
         if not (unowned and self._threads):
             return  # (no thread known: the processes could not be read, as warned)
         waiters = self._pointer_reader(SocketWaiters)
+        aio_holders: Optional[Dict[int, List[Owner]]] = None
         unknown: List[Flow] = []
         for flow in unowned:
             found, whole = waiters.waiting(
@@ -1304,7 +1313,9 @@ class OwnerFinder(KernelMemory):
                 if kind == "ring":
                     owners.update(self._ring_holders.get(address, ()))
                 elif kind == "aio":
-                    holders = self._aio_holders().get(address)
+                    if aio_holders is None:
+                        aio_holders = self._aio_holders()  # (read once, if needed)
+                    holders = aio_holders.get(address)
                     whole = whole and bool(holders)  # (its process not read)
                     owners.update(holders or ())
                 elif address in self._threads:
@@ -1316,9 +1327,9 @@ class OwnerFinder(KernelMemory):
         if unknown:
             vollog.warning(
                 "What waits on %d socket(s) that no process otherwise holds could not "
-                "be read from the image%s: a process holding one only through an "
-                "io_uring or AIO request or a system call waiting on it is not named, and "
-                "the socket shows as UNOWNED. %s",
+                "be read from the image%s: %s. They show as UNOWNED, but a process may "
+                "still hold one through an io_uring or AIO request, or a system call "
+                "waiting on it.",
                 len(unknown),
                 (
                     f" (the symbol table lacks {waiters.missing})"
@@ -1328,31 +1339,57 @@ class OwnerFinder(KernelMemory):
                 examples(unknown, lambda flow: flow.ends("->")),
             )
 
-    def _aio_holders(self) -> Mapping[int, List[Owner]]:
+    def _aio_holders(self) -> Dict[int, List[Owner]]:
         """The processes that have each Linux AIO context (by address), at
-        ``aio~`` (see AioContexts); read when first asked."""
-        if self._aio is None:
-            self._aio = collections.defaultdict(list)
-            try:
-                reader = self._pointer_reader(AioContexts)
-            except exceptions.SymbolError:
-                return self._aio  # (none known: those sockets are reported as not read)
-            for task, (pid, comm, _thread) in self._threads.items():
-                for ctx in reader.of(task)[0]:
-                    self._aio[ctx].append((pid, comm, "aio~"))
-        return self._aio
+        ``aio~`` (see AioContexts)."""
+        holders: Dict[int, List[Owner]] = collections.defaultdict(list)
+        try:
+            reader = self._pointer_reader(AioContexts)
+        except exceptions.SymbolError:
+            return holders  # (none known: those sockets are reported as not read)
+        for task, (pid, comm, _thread) in self._threads.items():
+            for ctx in reader.of(task)[0]:
+                holders[ctx].append((pid, comm, "aio~"))
+        return holders
 
     @staticmethod
-    def _unowned(flows: Dict[int, Flow]) -> List[Flow]:
+    def _live_sockets(flows: Dict[int, Flow]) -> List[Flow]:
+        """The sockets in ``flows`` that have a ``struct socket``."""
+        return [
+            flow
+            for flow in flows.values()
+            if flow.kind == "sock" and flow.values.get("socket")
+        ]
+
+    def _unowned(self, flows: Dict[int, Flow]) -> List[Flow]:
         """The live sockets in ``flows`` no process holds, but for the
         kernel's own."""
         return [
             flow
-            for flow in flows.values()
-            if flow.kind == "sock"
-            and flow.values.get("socket")
+            for flow in self._live_sockets(flows)
+            if not flow.owners and not flow.values.get("kern_sock")
+        ]
+
+    def _unheld_subflows(self, flows: Dict[int, Flow]) -> List[Flow]:
+        """The live sockets in ``flows`` no process holds that the kernel made
+        as subflows of a Multipath TCP socket: theirs is its struct socket."""
+
+        def shares_mptcp_socket(flow: Flow) -> bool:
+            try:
+                sk = int(self._kernel_object("socket", flow.values["socket"]).sk)
+            except READ_ERRORS:
+                return False
+            prot = self._word_at(sk + self._tcp.offset_of("prot")) if sk else None
+            return prot in self._mptcp_proto_addresses
+
+        return [
+            flow
+            for flow in (
+                self._live_sockets(flows) if self._mptcp_proto_addresses else ()
+            )
+            if flow.values.get("kern_sock")
             and not flow.owners
-            and not flow.values.get("kern_sock")
+            and shares_mptcp_socket(flow)
         ]
 
     def _credit_threads(self, flows: Dict[int, Flow]) -> None:
@@ -1383,20 +1420,21 @@ class OwnerFinder(KernelMemory):
                 kinds[file] = number, "file"
         holders: Dict[int, Set[Owner]] = collections.defaultdict(set)
         for task, (pid, comm, thread) in self._threads.items():
-            exact = {
-                kinds[file][0]
-                for file in (workers.files(task)[0] if workers else ())
-                if kinds.get(file, (-1, ""))[1] == "file"
-            }
             seen: Dict[int, Set[str]] = collections.defaultdict(set)
             for word in stacks.in_use(task)[0]:
                 number, what = kinds.get(word & ~3, (-1, ""))
                 if what == "file" or (what and not word & 3):  # (flags: a file's only)
                     seen[number].add(what)
-            for number in exact:
-                holders[number].add((pid, comm, f"~{thread}"))
-            for number, what in seen.items():
-                if len(what) >= 2 and number not in exact:
-                    holders[number].add((pid, comm, f"~{thread}?"))
+            places = {
+                number: f"~{thread}?"
+                for number, parts in seen.items()
+                if len(parts) >= 2
+            }
+            for file in workers.files(task)[0] if workers else ():
+                number, what = kinds.get(file, (-1, ""))
+                if what == "file":
+                    places[number] = f"~{thread}"  # (its request: no guess)
+            for number, place in places.items():
+                holders[number].add((pid, comm, place))
         for number, flow in enumerate(unowned):
             flow.owners = sorted(holders.get(number, ()), key=owner_order)

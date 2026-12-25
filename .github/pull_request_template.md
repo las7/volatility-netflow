@@ -2,7 +2,7 @@
 
 ## Tested on
 
-<!-- Kernels, architectures and images the change was run on, and the output before and after. -->
+<!-- Kernels, architectures and images the change was run on, and the difference in output (CONTRIBUTING.md, "Making a change", step 3). "None" is a fine answer for a change to the documents. -->
 
 ## Checklist
 

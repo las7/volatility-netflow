@@ -6,7 +6,7 @@
 <circle cx="38" cy="17" r="6" fill="#febc2e"/>
 <circle cx="56" cy="17" r="6" fill="#28c840"/>
 <text x="22.0" y="56" fill="#3fb950">$</text>
-<text x="37.7" y="56" fill="#e6edf3">vol -f mem.elf linux.netflow --scan</text>
+<text x="37.7" y="56" fill="#e6edf3">vol -p plugin -f mem.elf linux.netflow --scan</text>
 <text x="22.0" y="75" fill="#7d8590">Status</text>
 <text x="84.8" y="75" fill="#7d8590">Owners</text>
 <text x="320.3" y="75" fill="#7d8590">Remote</text>
@@ -73,38 +73,38 @@
 <text x="807.0" y="208" fill="#e6edf3">22:08:44.860</text>
 <text x="22.0" y="227" fill="#7d8590">...</text>
 <text x="22.0" y="265" fill="#3fb950">$</text>
-<text x="37.7" y="265" fill="#e6edf3">vol -f mem.elf linux.procio --pid 851 1521 1591</text>
+<text x="37.7" y="265" fill="#e6edf3">vol -p plugin -f mem.elf linux.procio --pid 851 1521 1591</text>
 <text x="53.4" y="284" fill="#7d8590" text-anchor="end">PID</text>
 <text x="100.5" y="284" fill="#7d8590" text-anchor="end">PPID</text>
 <text x="116.2" y="284" fill="#7d8590">COMM</text>
 <text x="194.7" y="284" fill="#7d8590">Started</text>
 <text x="367.4" y="284" fill="#7d8590" text-anchor="end">RChar</text>
 <text x="445.9" y="284" fill="#7d8590" text-anchor="end">WChar</text>
-<text x="524.4" y="284" fill="#7d8590" text-anchor="end">TCP Sent</text>
-<text x="634.3" y="284" fill="#7d8590" text-anchor="end">TCP Received</text>
+<text x="532.2" y="284" fill="#7d8590" text-anchor="end">TCP Acked</text>
+<text x="642.1" y="284" fill="#7d8590" text-anchor="end">TCP Received</text>
 <text x="53.4" y="303" fill="#e6edf3" text-anchor="end">851</text>
 <text x="100.5" y="303" fill="#e6edf3" text-anchor="end">1</text>
 <text x="116.2" y="303" fill="#e6edf3">rsyslogd</text>
 <text x="194.7" y="303" fill="#e6edf3">22:07:33.939</text>
 <text x="367.4" y="303" fill="#e6edf3" text-anchor="end">116298</text>
 <text x="445.9" y="303" fill="#e6edf3" text-anchor="end">184828</text>
-<text x="524.4" y="303" fill="#e6edf3" text-anchor="end">0</text>
-<text x="634.3" y="303" fill="#e6edf3" text-anchor="end">0</text>
+<text x="532.2" y="303" fill="#e6edf3" text-anchor="end">0</text>
+<text x="642.1" y="303" fill="#e6edf3" text-anchor="end">0</text>
 <text x="53.4" y="322" fill="#ff7b72" text-anchor="end">1521</text>
 <text x="100.5" y="322" fill="#ff7b72" text-anchor="end">1519</text>
 <text x="116.2" y="322" fill="#ff7b72">rsyslogd</text>
 <text x="194.7" y="322" fill="#ff7b72">22:07:52.506</text>
 <text x="367.4" y="322" fill="#ff7b72" text-anchor="end">22679386</text>
 <text x="445.9" y="322" fill="#ff7b72" text-anchor="end">43473525</text>
-<text x="524.4" y="322" fill="#ff7b72" text-anchor="end">7497</text>
-<text x="634.3" y="322" fill="#ff7b72" text-anchor="end">3170</text>
+<text x="532.2" y="322" fill="#ff7b72" text-anchor="end">7497</text>
+<text x="642.1" y="322" fill="#ff7b72" text-anchor="end">3170</text>
 <text x="53.4" y="341" fill="#e6edf3" text-anchor="end">1591</text>
 <text x="100.5" y="341" fill="#e6edf3" text-anchor="end">1521</text>
 <text x="116.2" y="341" fill="#e6edf3">rsync</text>
 <text x="194.7" y="341" fill="#e6edf3">22:08:44.874</text>
 <text x="367.4" y="341" fill="#e6edf3" text-anchor="end">0</text>
 <text x="445.9" y="341" fill="#e6edf3" text-anchor="end">0</text>
-<text x="524.4" y="341" fill="#e6edf3" text-anchor="end">1269066</text>
-<text x="634.3" y="341" fill="#e6edf3" text-anchor="end">3170</text>
+<text x="532.2" y="341" fill="#e6edf3" text-anchor="end">1269066</text>
+<text x="642.1" y="341" fill="#e6edf3" text-anchor="end">3170</text>
 </g>
 </svg>

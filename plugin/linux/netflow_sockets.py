@@ -101,17 +101,9 @@ READ_ERRORS = (
 )
 
 
-# (pid, process name, place): the place is a descriptor's number; "rI" for
-# the ring a thread of the process registered as ring I; "mem" for a socket
-# mapped into the process's memory (as lsof's "mem"); then, for what an
-# open file holds in turn, ":S" for slot S of an io_uring ring's table of
-# files, "<I" for the I-th file waiting in a message at a Unix socket
-# ("7:3" is slot 3 of the ring at descriptor 7, "r0:2" slot 2 of registered
-# ring 0, "5<1:0" slot 0 of a ring that waits, second, at descriptor 5);
-# "R~" for a request waiting in the ring at R, "aio~" for a Linux AIO
-# request of the process, "~T" for thread T waiting in a system call or (an
-# io_uring worker) running a request, "~T?" for a thread whose kernel stack
-# holds the socket (see OwnerFinder._credit_waiters and _credit_threads)
+# (pid, process name, place): the place is a descriptor's number, or one of
+# the others a process can hold a socket in, such as "mem", "7:3" or "~T"
+# (docs/reference.md, Owner notation)
 Owner = Tuple[int, str, Union[int, str]]
 
 
@@ -307,31 +299,28 @@ class StructReader:
 
 
 def _sock_common_fields(
-    prefix: str, old_dport: Optional[str] = None, old_num: Optional[str] = None
-) -> Dict[str, Tuple[Tuple[str, ...], str]]:
+    prefix: str, old_dport: Tuple[str, ...] = (), old_num: Tuple[str, ...] = ()
+) -> Dict[str, Tuple[object, ...]]:
     """The members of ``struct sock_common``, which every TCP object begins
     with, under ``prefix``.  Before 3.8 the ports were members of the
     enclosing structure (``old_dport``, ``old_num``)."""
-
-    def paths(name: str, *older: Optional[str]) -> Tuple[str, ...]:
-        return (prefix + name, *(path for path in older if path))
-
     return {
-        "family": (paths("skc_family"), "u"),
-        "state": (paths("skc_state"), "u"),
-        "daddr": (paths("skc_daddr"), "bytes"),
-        "rcv_saddr": (paths("skc_rcv_saddr"), "bytes"),
-        "dport": (paths("skc_dport", old_dport), "bytes"),  # network byte order
-        "num": (paths("skc_num", old_num), "u"),  # local port, host byte order
-        "v6_daddr": (paths("skc_v6_daddr"), "bytes"),
-        "v6_rcv_saddr": (paths("skc_v6_rcv_saddr"), "bytes"),
-        "prot": (paths("skc_prot"), "u"),
+        "family": (prefix + "skc_family", "u"),
+        "state": (prefix + "skc_state", "u"),
+        "daddr": (prefix + "skc_daddr", "bytes"),
+        "rcv_saddr": (prefix + "skc_rcv_saddr", "bytes"),
+        "dport": ((prefix + "skc_dport", *old_dport), "bytes"),  # network byte order
+        "num": ((prefix + "skc_num", *old_num), "u"),  # local port, host byte order
+        "v6_daddr": (prefix + "skc_v6_daddr", "bytes"),
+        "v6_rcv_saddr": (prefix + "skc_v6_rcv_saddr", "bytes"),
+        "prot": (prefix + "skc_prot", "u"),
+        "bound_dev_if": (prefix + "skc_bound_dev_if", "s"),
         # possible_net_t { struct net *net; } since 4.1, a bare pointer before,
         # and an empty struct without network namespaces: read the member whole.
-        "net": (paths("skc_net"), "u"),
+        "net": (prefix + "skc_net", "u"),
         # refcount_t since 4.11, atomic_t before
         "refcnt": (
-            paths("skc_refcnt.refs.counter", prefix + "skc_refcnt.counter"),
+            (prefix + "skc_refcnt.refs.counter", prefix + "skc_refcnt.counter"),
             "s",
         ),
     }
@@ -344,9 +333,10 @@ _INET = "inet_conn.icsk_inet."
 _SK = _INET + "sk."
 _SKC = _SK + "__sk_common."
 _TCP_SOCK_FIELDS: Dict[str, Tuple[object, ...]] = {
-    **_sock_common_fields(_SKC, _INET + "inet_dport", _INET + "inet_num"),
+    **_sock_common_fields(_SKC, (_INET + "inet_dport",), (_INET + "inet_num",)),
     "flags": ((_SKC + "skc_flags", _SK + "sk_flags"), "u"),  # in sock before 4.4
     "nulls_node": (_SKC + "skc_nulls_node", "bytes"),  # only its offset is used
+    "hash": (_SKC + "skc_hash", "u"),  # its low bits: its bucket in the ehash
     # inet_sock: the bound port in network byte order.  skc_num is zeroed
     # when the port is released at close, this copy is not.
     "sport": (_INET + "inet_sport", "bytes"),
@@ -507,23 +497,19 @@ ESSENTIAL_MEMBERS = (
 # holding any of them lies in a reused page is not shown at all.
 IDENTITY_MEMBERS = (*ESSENTIAL_MEMBERS, "type", "protocol", "net")
 
-#: The bits of a TCP socket read per connection, and what cannot be told
-#: where the symbol file gives one no place
+#: The bits of a TCP socket read per connection, and what follows for the rows
+#: where the symbol file gives one no place (docs/reference.md says why)
 UNPLACED_BIT_EFFECTS = {
-    "fastopen_connect": "whether a connection held back its first packet for "
-    "its first data (TCP_FASTOPEN_CONNECT, 4.11) cannot be read, so no opening "
-    "time is called exact",
-    "tcp_usec_ts": "whether a connection keeps TCP's times in microseconds "
-    "(6.7) cannot be read, so a connection attempt still waiting is given no "
-    "opening time",
-    "kern_sock": "whether a connection was made by the kernel for its own use "
-    "(4.11) cannot be read, so one held by no process shows as UNOWNED, not "
-    "KERNEL",
+    "fastopen_connect": "no opening time is called exact",
+    "tcp_usec_ts": "a connection attempt still waiting is given no opening time",
+    "kern_sock": "a connection of the kernel's own that no process holds shows as "
+    "UNOWNED, not KERNEL",
 }
 # What names an object: its ports and addresses (and an IPv6 one's IPv6
 # addresses, V6_MEMBERS); and, by kind, the members decode checks (against
 # SockDecoder._allowed) before it looks at page shares.  A full socket's sk_prot
-# can be swapped, so is not one of them.
+# can be swapped (kTLS, sockmap, MPTCP subflows), so it is checked by its
+# sk_prot_creator: what it is freed back to, never changed.
 NAME_MEMBERS = ("daddr", "rcv_saddr", "dport", "num", "sport")
 V6_MEMBERS = ("v6_daddr", "v6_rcv_saddr")
 CHECKED_MEMBERS = {
@@ -555,7 +541,7 @@ _TIMEWAIT6_FIELDS: Dict[str, Tuple[object, ...]] = {
 }
 
 _TIMEWAIT_FIELDS: Dict[str, Tuple[object, ...]] = {
-    **_sock_common_fields("__tw_common.", "tw_dport", "tw_num"),
+    **_sock_common_fields("__tw_common.", ("tw_dport",), ("tw_num",)),
     "substate": ("tw_substate", "u"),
     "sport": ("tw_sport", "bytes"),
     "ipv6_offset": ("tw_ipv6_offset", "u"),  # before 3.13
@@ -594,6 +580,13 @@ def sequence_gap(values: Dict[str, object], ahead: str, behind: str) -> Optional
     reused page of a partly overwritten socket)."""
     later, earlier = values.get(ahead), values.get(behind)
     return None if later is None or earlier is None else (later - earlier) & 0xFFFFFFFF
+
+
+def queued(values: Dict[str, object], ahead: str, behind: str) -> Optional[int]:
+    """Bytes from one place in a stream to a later one.  None if the later one
+    lies behind: halves of a busy socket copied a moment apart."""
+    gap = sequence_gap(values, ahead, behind)
+    return gap if gap is not None and gap < 1 << 31 else None
 
 
 def tick_stamps(values: Dict[str, object]) -> List[Optional[int]]:
@@ -738,24 +731,19 @@ class Flow:
     @property
     def disconnected_since_accept(self) -> bool:
         """Whether a socket made by accepting has been disconnected since
-        (connect with AF_UNSPEC): a program can so connect a socket it
-        accepted to anywhere, and the socket keeps the marks of accepting.
-        Known on any kernel where it then connected from a port connect
-        chose (NetFlow._read_bind_buckets) or bound a port it named
-        (SOCK_BINDPORT_LOCK, which accepting clears), the port of a socket
-        made by accepting being its listener's; and from 6.6 by its count
-        of disconnects, which starts from its listener's, so that one whose
-        listener was disconnected before it listened cannot be told apart.
-        Before 6.6 one bound to a port bind chose (port 0) is not known."""
+        (connect with AF_UNSPEC): its program may have connected it anywhere,
+        and it keeps the marks of accepting.  Told by its count of disconnects
+        (6.6; one whose listener was disconnected before it listened cannot be
+        told apart), or where that is not known by a port that is not its
+        listener's: one connect chose (NetFlow._read_bind_buckets) or one it
+        named itself.  See docs/kernel-notes.md, 4.8, also for what is missed."""
         values = self.values
-        return bool(
-            self.accept_mark[0]
-            and (
-                values.get("disconnects")
-                or values.get("port_by_connect")
-                or (values.get("userlocks") or 0) & SOCK_BINDPORT_LOCK
-            )
-        )
+        if not self.accept_mark[0]:
+            return False
+        if values.get("disconnects") is not None:
+            return bool(values["disconnects"])
+        named_port = (values.get("userlocks") or 0) & SOCK_BINDPORT_LOCK
+        return bool(values.get("port_by_connect") or named_port)
 
     @property
     def rebuilt(self) -> bool:
@@ -775,16 +763,12 @@ class Flow:
     @property
     def renumbered(self) -> bool:
         """Whether a socket's sequence numbers may go on from an earlier
-        connection, not from the clock: disconnecting (connect with
-        AF_UNSPEC) leaves the next number at the last one sent and the
-        largest window past it (at 2 for a socket never connected), and
-        connecting again takes a new one only where that is 0.  Known from
-        6.6, by the count of disconnects (a socket made by accepting starts
-        from its listener's); and on any kernel for one that listened first:
-        a backlog, where it neither listens nor was made by accepting; and
-        for one made by accepting, as far as disconnected_since_accept
-        tells.  Before 6.6 one that was connected first is not known so
-        (docs/reference.md, Opened By)."""
+        connection, not from the clock, as one disconnected (connect with
+        AF_UNSPEC) and connected again has them (docs/kernel-notes.md, 4.8).
+        Known from 6.6, by the count of disconnects; on any kernel for one
+        that listened first (a backlog, where it neither listens nor was made
+        by accepting), and for one made by accepting, as far as
+        disconnected_since_accept tells."""
         values = self.values
         return (
             bool(values.get("disconnects"))
@@ -810,15 +794,12 @@ class Flow:
 
     @property
     def unacked(self) -> Optional[int]:
-        """Sent or queued and not yet acknowledged, as ss shows it (Send-Q):
-        ``write_seq - snd_una``, where this side's SYN and FIN count one each,
-        as in ``bytes_acked``.  An abortive close (``tcp_disconnect()``)
-        drops what was outstanding and moves ``write_seq`` on by the largest
-        window the other side offered (``max_window``, kept) and 2; taken
-        off, what is left is what was outstanding when the connection was
-        cut off.  None where less than that lies between the two (no such
-        move)."""
-        gap = sequence_gap(self.values, "write_seq", "snd_una")
+        """Sent or queued and not yet acknowledged, as ss shows it (Send-Q).
+        An abortive close moves ``write_seq`` on by ``max_window + 2``
+        (docs/kernel-notes.md, 5.3): taken off, what is left was outstanding
+        when the connection was cut off.  None where less than that lies
+        between the two (no such move)."""
+        gap = queued(self.values, "write_seq", "snd_una")
         if not gap or not self.disconnected:
             return gap
         window = self.values.get("max_window")
@@ -933,15 +914,10 @@ class SockDecoder:
         self.tcp = tcp
         self.timewait = timewait
         self.request = request
-        # Before 3.13 the IPv6 addresses are not in sock_common but further
-        # along in the object; only then are these readers used.  (7.0 has a
-        # member of the old name again, with another meaning.)
         self.tcp6 = self._older_ipv6(tcp, tcp6)
         self.timewait6 = self._older_ipv6(timewait, timewait6)
         self.net_addresses = set(net_addresses)
-        # What the members decode checks (CHECKED_MEMBERS) may hold.  sk_prot
-        # can be swapped (kTLS, sockmap, MPTCP subflows), so a full socket is
-        # checked by sk_prot_creator: what it is freed back to, never changed.
+        # what the members decode checks (CHECKED_MEMBERS) may hold
         protos = set(proto_addresses)
         self._allowed = {
             "family": (AF_INET, AF_INET6),
@@ -966,7 +942,9 @@ class SockDecoder:
     def _older_ipv6(
         common: StructReader, older: Optional[StructReader]
     ) -> Optional[StructReader]:
-        """``older`` where the IPv6 addresses are in it and not in sock_common."""
+        """``older``, which reads the IPv6 addresses where they were before
+        3.13, if this kernel keeps them there and not in sock_common.  (7.0
+        has a member of the old name again, with another meaning.)"""
         if older is None or common.has("v6_daddr"):
             return None
         return older if all(map(older.has, V6_MEMBERS)) else None
@@ -976,19 +954,16 @@ class SockDecoder:
         """(local address, local port, remote address, remote port), or None
         if a part is not known.  A closed socket's port number (num) is
         zeroed; the port in network order (sport) keeps it."""
-        family = values.get("family")
         try:
-            if family == AF_INET:
+            if values["family"] == AF_INET:
                 local = str(ipaddress.IPv4Address(values["rcv_saddr"]))
                 remote = str(ipaddress.IPv4Address(values["daddr"]))
-            elif family == AF_INET6:
+            else:
                 local_6 = ipaddress.IPv6Address(values["v6_rcv_saddr"])
                 remote_6 = ipaddress.IPv6Address(values["v6_daddr"])
                 # An IPv6 socket carrying IPv4 uses ::ffff:a.b.c.d
                 local = str(local_6.ipv4_mapped or local_6)
                 remote = str(remote_6.ipv4_mapped or remote_6)
-            else:
-                return None
             remote_port = int.from_bytes(values["dport"], "big")
             local_port = int(values["num"]) or int.from_bytes(values["sport"], "big")
             return local, local_port, remote, remote_port
@@ -997,15 +972,10 @@ class SockDecoder:
 
     @staticmethod
     def counters_plausible(values: Dict[str, object]) -> bool:
-        """False if a full socket's counters cannot belong together.
-
-        A remnant found by scanning may have been partly overwritten, or be a
-        copy whose two halves come from unrelated pages (a record is larger
-        than half a page).  Its addresses can look fine while its counters
-        are someone else's bytes.  Two properties always hold for a real
-        socket: a byte count is nowhere near 2^56, and a segment carries at
-        most 65535 bytes, so bytes cannot exceed segments times that.
-        """
+        """False if a full socket's counters cannot belong together: part of
+        a remnant found by scanning can be someone else's bytes
+        (docs/kernel-notes.md, 5.2a).  A byte count is nowhere near 2^56, and
+        a segment carries at most 65535 bytes."""
         for name in ("bytes_sent", "bytes_acked", "bytes_received", "bytes_retrans"):
             value = values.get(name)
             if value is not None and value >= 1 << 56:
@@ -1095,7 +1065,7 @@ class SockDecoder:
         object_end = max([reader.size] + [high for _low, high in names])
         invariants = INVARIANT_MEMBERS[kind]
         ranges = []
-        start, end = 0, self.page_size - page_offset % self.page_size
+        start, end = 0, self.page_size - page_offset
         while start < object_end:
             share = (start, min(end, object_end))
             held = [
@@ -1183,10 +1153,10 @@ class SockDecoder:
         if not self._plausible(kind, values, scanned=page_offset is not None):
             return None
         foreign = self.foreign_ranges(kind, reader, values, page_offset)
-        named = (
-            not foreign or self._blank_foreign(reader, values, foreign)
-        ) and self._read_older_ipv6_addresses(kind, values, data, foreign)
-        addresses = self.addresses(values) if named else None
+        addresses = None
+        if not foreign or self._blank_foreign(reader, values, foreign):
+            self._read_older_ipv6_addresses(kind, values, data, foreign)
+            addresses = self.addresses(values)
         if addresses is None:
             if page_offset is not None:
                 self.left_out += 1  # what names it lay in a reused page
@@ -1224,20 +1194,19 @@ class SockDecoder:
         values: Dict[str, object],
         data: bytes,
         foreign: List[Tuple[int, int]],
-    ) -> bool:
+    ) -> None:
         """Before 3.13 an IPv6 object keeps its addresses further along in
-        the same object, not in ``sock_common``: reads them there.  False if
-        they lie in a reused page."""
+        the same object, not in ``sock_common``: reads them there.  They stay
+        None where they lie in a reused page, or where a TIME_WAIT entry says
+        they are is not in it."""
         older = self._older_ipv6_block(kind, values)
         if values.get("family") != AF_INET6 or older is None:
-            return True
+            return
         block, start = older
         if kind == "timewait" and not 0 < start < len(data):
-            return True  # where the entry says its addresses are is not in it
-        if any(block.overlaps(alias, foreign, start) for alias in V6_MEMBERS):
-            return False
-        values.update(block.unpack(data[start:]))
-        return True
+            return
+        if not any(block.overlaps(alias, foreign, start) for alias in V6_MEMBERS):
+            values.update(block.unpack(data[start:]))
 
 
 class KernelMemory:
@@ -1343,9 +1312,15 @@ class KernelMemory:
             return None
 
     def _is_kernel_pointer(self, value: int) -> bool:
-        """True if the value is an address the kernel has mapped and that
-        memory is in the image."""
-        return bool(value) and self._kernel_layer.is_valid(value, 1)
+        """Whether the value is an address the kernel has mapped, whether or
+        not that memory is in the image."""
+        try:
+            self._kernel_layer.translate(value)
+        except exceptions.PagedInvalidAddressException:
+            return False
+        except exceptions.InvalidAddressException:
+            pass  # (mapped: only the page itself is missing)
+        return bool(value)
 
     def _int(self, data: bytes) -> int:
         return int.from_bytes(data, self._byteorder)

@@ -14,7 +14,7 @@ import datetime
 import math
 import re
 import struct
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from volatility3.framework import exceptions, interfaces
 from volatility3.plugins.linux.netflow_sockets import (
@@ -145,10 +145,8 @@ def ns_datetime(nanoseconds: Optional[int]) -> Optional[datetime.datetime]:
     if nanoseconds is None or nanoseconds <= 0:
         return None
     try:
-        return datetime.datetime.fromtimestamp(
-            nanoseconds // 1000 / 1_000_000, tz=datetime.timezone.utc
-        )
-    except (OverflowError, OSError, ValueError):
+        return EPOCH + datetime.timedelta(microseconds=nanoseconds // 1000)
+    except OverflowError:
         return None
 
 
@@ -156,10 +154,10 @@ class KernelClock:
     """Turns the kernel's internal clocks into wall-clock time.
 
     TCP stamps most events in *jiffies* (a counter that ticks ``HZ`` times a
-    second, and ``HZ`` is a build option that is not stored anywhere), and one
-    in microseconds of the monotonic clock.  The timekeeper structure gives the
-    wall-clock and monotonic time of the last tick, and ``jiffies_64`` the tick
-    count at that same moment, so any stamp can be placed relative to it.
+    second), and one in microseconds of the monotonic clock.  The timekeeper
+    structure gives the wall-clock and monotonic time of the last tick, and
+    ``jiffies_64`` the tick count at that same moment, so any stamp can be
+    placed relative to it.
     """
 
     HZ_CANDIDATES = (100, 250, 300, 1000)
@@ -201,6 +199,31 @@ class KernelClock:
         # what each CPU adds to a per-CPU address (see _per_cpu_bases)
         self.per_cpu_bases: Optional[List[Optional[int]]] = None
 
+        self._read_wall_clock(vmlinux)
+        if not ticks:
+            return
+
+        self.per_cpu_bases = _per_cpu_bases(context, vmlinux, byteorder)
+        jiffies = read_symbol_int(context, vmlinux, "jiffies_64", 8, byteorder)
+        if jiffies is None:
+            jiffies = read_symbol_int(context, vmlinux, "jiffies", 8, byteorder)
+        self.jiffies_64 = jiffies
+        self.hz = self._read_hz(vmlinux)
+        self.tcp_offset_ns = self.offs_real_ns
+        self.apply_cpu_tick_records(
+            self._cpu_tick_records(vmlinux, context, self.per_cpu_bases),
+            vmlinux.get_type("pointer").size,
+            # monotonic time of one tick boundary
+            read_symbol_int(
+                context, vmlinux, "last_jiffies_update", 8, byteorder, signed=True
+            ),
+        )
+        self._warn_unread()
+
+    def _read_wall_clock(self, vmlinux) -> None:
+        """Reads the clocks of the timekeeper, how long the machine was
+        suspended and how often the clock was set; what cannot be read stays
+        None."""
         timekeeper = self._timekeeper(vmlinux)
         try:
             if timekeeper is not None:
@@ -217,27 +240,8 @@ class KernelClock:
         try:
             if timekeeper is not None and timekeeper.has_member("clock_was_set_seq"):
                 self.clock_set_count = int(timekeeper.clock_was_set_seq)
-        except (exceptions.VolatilityException, AttributeError, TypeError):
+        except READ_ERRORS:
             pass
-        if not ticks:
-            return
-
-        self.per_cpu_bases = _per_cpu_bases(context, vmlinux, byteorder)
-        jiffies = read_symbol_int(context, vmlinux, "jiffies_64", 8, byteorder)
-        if jiffies is None:
-            jiffies = read_symbol_int(context, vmlinux, "jiffies", 8, byteorder)
-        self.jiffies_64 = jiffies
-        self.hz = self._infer_hz(vmlinux, context, byteorder)
-        self.tcp_offset_ns = self.offs_real_ns
-        self.apply_cpu_tick_records(
-            self._cpu_tick_records(vmlinux, context, self.per_cpu_bases),
-            vmlinux.get_type("pointer").size,
-            # monotonic time of one tick boundary
-            read_symbol_int(
-                context, vmlinux, "last_jiffies_update", 8, byteorder, signed=True
-            ),
-        )
-        self._warn_unread()
 
     def _warn_unread(self) -> None:
         """Says which of the readings every time rests on are missing."""
@@ -344,7 +348,7 @@ class KernelClock:
                 value = kernel_ns(vmlinux.object_from_symbol("total_sleep_time"))
             else:
                 return None
-        except (exceptions.VolatilityException, AttributeError, TypeError):
+        except READ_ERRORS:
             return None
         # more than fifty years is not a reading
         return value if 0 <= value < 50 * 365 * 86400 * NS_PER_S else None
@@ -358,55 +362,44 @@ class KernelClock:
         match = re.match(rb"Linux version (\d+)\.(\d+)", banner)
         return (int(match.group(1)), int(match.group(2))) if match else None
 
-    @classmethod
-    def fit_hz(cls, jiffies_64: int, mono_ns: int) -> Tuple[int, float]:
-        """Finds the tick rate that explains the tick counter.
+    def _read_hz(self, vmlinux) -> Optional[int]:
+        """The kernel's tick rate (HZ): from how long its clock source that
+        counts ticks says one lasts (docs/kernel-notes.md, 4.3), or if that is
+        not in the image, the common rate that best explains the tick count."""
+        rates = self.HZ_CANDIDATES
+        try:
+            source = vmlinux.object_from_symbol("clocksource_jiffies")
+            tick = int(source.mult) >> int(source.shift)
+            if 10**5 <= tick <= 10**8:  # (a rate of 10 to 10,000: not damaged)
+                rates = (round(NS_PER_S / tick),)
+        except READ_ERRORS as error:
+            vollog.debug("Cannot read the length of a tick: %s", error)
+        if self.jiffies_64 is None or self.mono_ns is None:
+            return rates[0] if len(rates) == 1 else None
+        hz, missed_s = self.fit_hz(self.jiffies_64, self.mono_ns, rates)
+        if missed_s > 30:
+            vollog.warning(
+                "The kernel's tick rate (HZ) is uncertain: %d per second misses the "
+                "tick count by %.0f s. Times read from tick stamps may be wrong.",
+                hz,
+                missed_s,
+            )
+        return hz
 
-        jiffies_64 starts at INITIAL_JIFFIES = 2^32 - 300*HZ (so that a wrap
-        of the 32-bit counter is exercised five minutes after boot) and then
-        advances HZ times per monotonic second.  Returns the best candidate
-        and by how many seconds it misses.
-        """
+    @classmethod
+    def fit_hz(
+        cls, jiffies_64: int, mono_ns: int, rates: Iterable[int] = HZ_CANDIDATES
+    ) -> Tuple[int, float]:
+        """The rate that best explains the tick count, and by how many
+        seconds it misses: jiffies_64 starts at initial_jiffies(HZ) and
+        advances HZ times per monotonic second."""
 
         def miss(hz: int) -> float:
             predicted = cls.initial_jiffies(hz) + (mono_ns * hz) // NS_PER_S
             return abs(predicted - jiffies_64) / hz
 
-        best = min(cls.HZ_CANDIDATES, key=miss)  # (the first of equals)
+        best = min(rates, key=miss)  # (the first of equals)
         return best, miss(best)
-
-    def _infer_hz(self, vmlinux, context, byteorder: str) -> Optional[int]:
-        """HZ is a build option that is stored nowhere: work it out."""
-        best = None
-        if self.jiffies_64 is not None and self.mono_ns is not None:
-            best, best_error = self.fit_hz(self.jiffies_64, self.mono_ns)
-            if best_error > 30:
-                vollog.warning(
-                    "The kernel's tick rate (HZ) is uncertain: the closest standard "
-                    "rate, %d per second, misses the tick count by %.0f s. Times "
-                    "read from tick stamps may be wrong.",
-                    best,
-                    best_error,
-                )
-        # Cross-check with tick_nsec (nanoseconds per tick) where it exists.
-        size = vmlinux.get_type("pointer").size
-        recorded = read_symbol_int(context, vmlinux, "tick_nsec", size, byteorder) or 0
-        if recorded:
-            from_tick = min(
-                self.HZ_CANDIDATES, key=lambda hz: abs(tick_nsec(hz) - recorded)
-            )
-            if best is None:
-                best = from_tick
-            elif best != from_tick:
-                vollog.warning(
-                    "Two readings of the kernel's tick rate (HZ) disagree: %d per "
-                    "second from the tick count, %d from tick_nsec. The first is "
-                    "used; times read from tick stamps are wrong if the second is "
-                    "right.",
-                    best,
-                    from_tick,
-                )
-        return best
 
     @staticmethod
     def initial_jiffies(hz: int) -> int:
@@ -423,19 +416,18 @@ class KernelClock:
     @property
     def tcp_error_ns(self) -> Optional[int]:
         """How far a time read from TCP's microsecond clock can lie from the
-        truth (a setting of the wall clock since aside).  Nothing where it is
-        the monotonic clock and its offset was read.  Where the connections
-        measured it against tick times tied to the clock: that measurement's
-        margin, and on 4.13 to 4.19 the scheduler clock's drift since
-        start-up, NTP's limit at most.  None where nothing bounds it."""
+        truth (a setting of the wall clock since aside).  Nothing from 4.20,
+        where it is the monotonic clock.  On 4.13 to 4.19, where the
+        connections measured it against tick times tied to the clock: that
+        measurement's margin and the scheduler clock's drift since start-up,
+        NTP's limit at most.  None where nothing bounds it."""
         if self.tcp_offset_ns is None or not self.tcp_clock_settled:
             return None
-        if self.tcp_clock_monotonic and self.tcp_offset_ns == self.offs_real_ns:
+        if self.tcp_clock_monotonic:
             return 0
         if not self.ticks_checked or self.mono_ns is None:
             return None
-        drift = 0 if self.tcp_clock_monotonic else self.MAX_DRIFT * self.mono_ns
-        return self.stamp_margin_ns + int(drift)
+        return self.stamp_margin_ns + int(self.MAX_DRIFT * self.mono_ns)
 
     @property
     def tcp_clock_settled(self) -> bool:
@@ -510,10 +502,9 @@ class KernelClock:
 
     def newest_tick_stamp(self, stamps: Iterable[Optional[int]]) -> Optional[int]:
         """The most recent of several 32-bit tick stamps (zero: never set)."""
-        stamps = [stamp for stamp in stamps if stamp]
-        if not stamps or self.jiffies_64 is None or not self.hz:
+        if not self.ticks_known:
             return None
-        return min(stamps, key=self._ticks_before_capture)
+        return min(filter(None, stamps), key=self._ticks_before_capture, default=None)
 
     def observe_capture_span(
         self,
@@ -537,9 +528,7 @@ class KernelClock:
             elif self.ticks_known:
                 # a kernel without the microsecond clock (before 4.13)
                 limit = self.MAX_CAPTURE_SPAN_TICK_ONLY_SECONDS * self.hz
-                for stamp in tick_stamps:
-                    if not stamp:
-                        continue
+                for stamp in filter(None, tick_stamps):
                     ahead_ticks = (stamp - self.jiffies_64) & 0xFFFFFFFF
                     # (unless a reading one wrap earlier is after start-up)
                     if 0 < ahead_ticks <= limit and self._only_reading_of(
@@ -554,7 +543,7 @@ class KernelClock:
     ) -> Optional[int]:
         """Ticks from a 32-bit stamp back to the captured count (see
         jiffies32_to_datetime)."""
-        if not stamp or self.jiffies_64 is None or not self.hz:
+        if not stamp or not self.ticks_known:
             return None
         delta = self._ticks_before_capture(stamp)
         if minimum_age is not None:
@@ -565,8 +554,9 @@ class KernelClock:
                 - self.UNWRAP_SLACK_SECONDS
                 - self.MAX_DRIFT * abs(minimum_age)
             )
-            while self._ns_back(delta) / NS_PER_S < floor:
-                delta += 1 << 32
+            short_ns = int(floor * NS_PER_S) - self._ns_back(delta)
+            if short_ns > 0:
+                delta += (-(-short_ns // (self.tick_ns << 32))) << 32
         elif not latest and not self._only_reading_of(self.jiffies_64 - delta):
             return None  # a reading one wrap earlier is as possible
         if delta > self.up_ticks:
@@ -594,9 +584,7 @@ class KernelClock:
         the capture is taken; or, with ``latest`` False, only a reading no other can
         stand for (_only_reading_of).  One older than start-up is unknown."""
         ticks = self._ticks_back(stamp, minimum_age, latest)
-        if ticks is None or self.wall_ns is None:
-            return None
-        return ns_datetime(self._wall_ns_ticks_ago(ticks))
+        return None if ticks is None else ns_datetime(self._wall_ns_ticks_ago(ticks))
 
     def tick_time_exact(self, when: Optional[datetime.datetime]) -> bool:
         """Whether a time read from a 32-bit tick stamp is exact: the tick
@@ -647,8 +635,8 @@ class KernelClock:
         for longer than a wrap (see Dating._warn_if_ticks_wrapped).  A
         deadline before start-up is not one.
         """
-        if value is None or not self.ticks_known:
-            return None
+        if not value or not self.ticks_known:
+            return None  # (zero: in a page of zeros; a timer once armed has one)
         if size < 8:
             limit = self.latest_jiffies + longest_s * self.hz
             value = latest_not_after(value, limit, 1 << (8 * size))
@@ -700,15 +688,10 @@ class KernelClock:
         capture the time lies within the tick that was counted.
         """
         records: List[Tuple[int, int, bool]] = []
+        if bases is None or not vmlinux.has_symbol("tick_cpu_sched"):
+            return records
         try:
-            if bases is None or not vmlinux.has_symbol("tick_cpu_sched"):
-                return records
-            tick_sched = vmlinux.get_type("tick_sched")
-            if not (
-                tick_sched.has_member("last_jiffies")
-                and tick_sched.has_member("idle_entrytime")
-            ):
-                return records
+            record_size = vmlinux.get_type("tick_sched").size
             layer = context.layers[vmlinux.layer_name]
             mask = (1 << (8 * vmlinux.get_type("pointer").size)) - 1
             # 64-bit x86 kernels up to 6.14 keep a per-CPU variable's symbol as a
@@ -721,20 +704,18 @@ class KernelClock:
                 if base is None:
                     continue  # (its entry is not in the image)
                 address = (symbol + base) & mask
-                if not layer.is_valid(address, tick_sched.size):
+                if not layer.is_valid(address, record_size):
                     continue
                 record = vmlinux.object(
                     object_type="tick_sched", offset=address, absolute=True
                 )
                 if record.has_member("idle_active"):
                     idle = bool(int(record.idle_active))
-                elif record.has_member("flags"):
-                    idle = bool(int(record.flags) & self.TS_FLAG_IDLE_ACTIVE)
                 else:
-                    idle = False
+                    idle = bool(int(record.flags) & self.TS_FLAG_IDLE_ACTIVE)
                 ticks = int(record.last_jiffies)
                 entered = kernel_ns(record.idle_entrytime)
-                if ticks and entered > 0:
+                if ticks:
                     records.append((ticks, entered, idle))
         except READ_ERRORS as error:
             vollog.debug("Cannot read the per-CPU tick records: %s", error)
@@ -782,8 +763,9 @@ class KernelClock:
         self.tick_anchor = self.PER_CPU_ANCHOR
 
     def report_tick_skew(self) -> None:
-        """Warns where the anchor moved the ticks by more than two: the tick
-        counter and the clock were copied at different moments."""
+        """Says where the anchor moved the ticks by more than two: the tick
+        counter and the clock were copied at different moments.  Not a warning:
+        so it is in most images of a running machine, and it is corrected."""
         if not self.tick_skew_ns or abs(self.tick_skew_ns) <= 2 * self.tick_ns:
             return
         sources = []
@@ -791,10 +773,9 @@ class KernelClock:
             sources.append(self.PER_CPU_ANCHOR)
         if self.skew_sockets:
             sources.append(f"{self.skew_sockets} sockets")
-        vollog.warning(
-            "This image is not a single instant: the kernel's tick counter and "
-            "wall clock were captured %.3f s apart. Times derived from tick "
-            "stamps were corrected using %s.",
+        vollog.info(
+            "The kernel's tick counter and wall clock were copied %.3f s apart. "
+            "Times read from tick stamps are corrected for it, using %s.",
             abs(self.tick_skew_ns) / NS_PER_S,
             " and ".join(sources),
         )
@@ -965,8 +946,7 @@ def siphash24(key: bytes, data: bytes) -> int:
 
     # the last word: the bytes left over, zeros, and the length's low byte
     padded = data + bytes(7 - len(data) % 8) + bytes([len(data) & 0xFF])
-    for offset in range(0, len(padded), 8):
-        word = int.from_bytes(padded[offset : offset + 8], "little")
+    for (word,) in struct.iter_unpack("<Q", padded):
         v3 ^= word
         rounds(2)
         v0 ^= word
@@ -983,11 +963,10 @@ _MD5_SINES = [
 ]
 
 
-def md5_transform(state: Iterable[int], block: List[int]) -> List[int]:
+def md5_transform(state: Sequence[int], block: Sequence[int]) -> List[int]:
     """One MD5 compression step on 32-bit words (the kernel's md5_transform())."""
     mask = 0xFFFFFFFF
-    start = list(state)
-    a, b, c, d = start
+    a, b, c, d = state
     for index in range(64):
         if index < 16:
             mixed, word = (b & c) | (~b & d), index
@@ -1001,7 +980,7 @@ def md5_transform(state: Iterable[int], block: List[int]) -> List[int]:
         shift = _MD5_SHIFTS[index]
         a, d, c = d, c, b
         b = (b + ((mixed << shift | mixed >> (32 - shift)) & mask)) & mask
-    return [(old + new) & mask for old, new in zip(start, (a, b, c, d))]
+    return [(old + new) & mask for old, new in zip(state, (a, b, c, d))]
 
 
 class IsnClock:
@@ -1051,7 +1030,7 @@ class IsnClock:
             block += [(words[4] + ports) & 0xFFFFFFFF, *words[5:]]
             return md5_transform(struct.unpack("<4I", local), block)[0]
         state = (*struct.unpack("<2I", local + remote), ports, words[15])
-        return md5_transform(state, list(words))[0]
+        return md5_transform(state, words)[0]
 
     def phase_ns(self, values: Dict[str, object]) -> Optional[int]:
         """Wall-clock time of the opening, modulo PERIOD_NS.
@@ -1071,7 +1050,7 @@ class IsnClock:
         return ((start - hashed) & 0xFFFFFFFF) << 6
 
 
-def sha1_transform(state: Iterable[int], block: bytes) -> List[int]:
+def sha1_transform(state: Sequence[int], block: bytes) -> List[int]:
     """One SHA-1 compression step on a 64-byte block (the kernel's sha_transform())."""
     mask = 0xFFFFFFFF
     words = list(struct.unpack(">16I", block))
@@ -1080,8 +1059,7 @@ def sha1_transform(state: Iterable[int], block: bytes) -> List[int]:
             words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16]
         )
         words.append((mixed << 1 | mixed >> 31) & mask)
-    start = list(state)
-    a, b, c, d, e = start
+    a, b, c, d, e = state
     for index, word in enumerate(words):
         if index < 20:
             mixed, constant = (b & c) | (~b & d), 0x5A827999
@@ -1099,7 +1077,7 @@ def sha1_transform(state: Iterable[int], block: bytes) -> List[int]:
             c,
             d,
         )
-    return [(old + new) & mask for old, new in zip(start, (a, b, c, d, e))]
+    return [(old + new) & mask for old, new in zip(state, (a, b, c, d, e))]
 
 
 class SynCookies:
@@ -1147,7 +1125,7 @@ class SynCookies:
         self._secrets = {AF_INET: secret4, AF_INET6: secret6}
         #: the families whose secret the image does not show
         self.unknown = frozenset(unknown)
-        # IPv4's table of segment sizes before 3.13 (see SEGMENT_SIZES)
+        # whether to try the tables from before 3.13 too (see SEGMENT_SIZES)
         self._old_table = old_table
 
     @classmethod
@@ -1233,20 +1211,18 @@ class SynCookies:
             return None
         clamp = values.get("mss_clamp")
         tables = self.SEGMENT_SIZES[family][: 2 if self._old_table else 1]
-        if clamp is not None and not any(clamp in table for table in tables):
-            return None
-        # the client's starting number: its SYN, one before the bytes received
-        theirs = (received - 1) & 0xFFFFFFFF
-        rest = (cookie - self._hash(inputs, 0, 0) - theirs) & 0xFFFFFFFF
         entries = sum(
             len(table) if clamp is None else table.count(clamp) for table in tables
         )
-        reach = min(
-            self.SEARCH_LIMIT, max(0, newest_count - max(oldest_count, 0)) // 256 + 1
-        )
+        if not entries:
+            return None  # a limit no cookie gives
+        # the client's starting number: its SYN, one before the bytes received
+        theirs = (received - 1) & 0xFFFFFFFF
+        rest = (cookie - self._hash(inputs, 0, 0) - theirs) & 0xFFFFFFFF
+        reach = min(self.SEARCH_LIMIT, (newest_count - oldest_count) // 256 + 1)
         chance = reach * entries / (1 << 24)
         latest = latest_not_after(rest >> self.COUNT_SHIFT, newest_count, 256)
-        for count in range(latest, max(oldest_count, 0) - 1, -256)[: self.SEARCH_LIMIT]:
+        for count in range(latest, oldest_count - 1, -256)[: self.SEARCH_LIMIT]:
             choice = (rest - self._hash(inputs, count & 0xFFFFFFFF, 1)) & self.MASK
             for table in tables:
                 if choice < len(table) and clamp in (None, table[choice]):

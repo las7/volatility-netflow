@@ -4,47 +4,50 @@ labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: >
-        Do not attach memory images or full output: they contain the addresses,
-        processes and often the data of the machine they came from. Trim the
-        output to the rows that matter.
+      value: |
+        The [troubleshooting page](https://github.com/las7/volatility-netflow/blob/main/docs/troubleshooting.md) covers a missing symbol table, no rows, no owners and columns of `-`.
+
+        Do not attach memory images or full output: they contain the addresses, processes and often the data of the machine they came from. Trim the output to the rows that matter.
   - type: textarea
     id: what
     attributes:
       label: What happened
-      description: What the plugin showed, and what you expected instead.
+      description: What the plugin showed, what you expected instead, and what tells you so (ss on the machine, a log, another plugin).
     validations:
       required: true
   - type: input
     id: command
     attributes:
       label: Command
-      placeholder: vol -f memory.lime -p plugin linux.netflow --scan
+      placeholder: vol -p plugin -f memory.img linux.netflow --scan
     validations:
       required: true
   - type: textarea
     id: output
     attributes:
-      label: Output (with -vv, trimmed)
+      label: Output, with every warning
+      description: Run the command again with -vv. Keep the warnings whole and trim the rows.
       render: text
+    validations:
+      required: true
   - type: input
     id: versions
     attributes:
       label: Versions
-      description: Volatility 3 (the first line vol prints) and the plugin's _version
-      placeholder: Volatility 3 Framework 2.28.2, linux.netflow 4.10.0
+      description: Volatility 3 (the first line vol prints), and the plugin's commit (git rev-parse --short HEAD)
+      placeholder: Volatility 3 Framework 2.28.2, bec4ebf
     validations:
       required: true
   - type: input
     id: kernel
     attributes:
-      label: Kernel and architecture
-      description: From linux.banners
-      placeholder: 6.8.0-147-generic, x86_64, Ubuntu 24.04
+      label: Kernel
+      description: The line that "vol -f memory.img banners" prints
+      placeholder: Linux version 6.8.0-147-generic (buildd@...) ... Ubuntu 24.04
     validations:
       required: true
   - type: input
     id: acquisition
     attributes:
       label: How the image was taken, and where the symbol file came from
-      placeholder: AVML on a running machine; ISF from the distribution's debug symbols
+      placeholder: AVML on a running machine; symbol file from the public collection

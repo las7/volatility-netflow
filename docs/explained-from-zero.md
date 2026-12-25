@@ -249,8 +249,8 @@ of these against a live system (section 12):
   encrypted bytes, which is slightly more than the content.
 
 **Which kernels have which numbers.** The counters were added to Linux over
-time. On an older system the plugin shows the ones that exist and leaves the
-others empty.
+time. On an older system the plugin shows the ones that exist and prints `-`
+for the others.
 
 | Linux version | What exists |
 |---|---|
@@ -294,9 +294,10 @@ The first three stamps are stored in **ticks** (the kernel calls them
 *jiffies*). The kernel keeps a counter that goes up a fixed number of times
 per second. That number, called **HZ**, is chosen when the kernel is built: it
 is 1000 on current Ubuntu, 250 on Debian and on older or 32-bit Ubuntu, 100 on
-some others. HZ is not stored anywhere in memory, so the plugin works it out:
-the kernel also keeps a precise count of seconds since it started, and the
-tick counter starts from a known value, so only one HZ fits both.
+some others. The plugin reads it from the kernel's own note of how long a tick
+lasts. If that part of memory is missing, it works HZ out: the kernel also
+keeps a precise count of seconds since it started, and the tick counter starts
+from a known value, so as a rule only one HZ fits both.
 
 That starting value is deliberately odd. The counter starts five minutes
 *before* the point where its lower half overflows, so that overflow bugs show
@@ -401,13 +402,12 @@ every tick began. (Almost: a processor that goes idle just after a tick began
 but before the kernel counted it pairs the time with the count before, and
 a virtual machine can count a tick milliseconds late. The connection records
 then show every tick dated one too late, and the plugin moves it back.) The
-plugin uses these records instead of relying on the two separate values, and
-tells you when it found a gap:
+plugin uses these records instead of relying on the two separate values. Run
+with `-v`, it says when it found a gap:
 
 ```
-This image is not a single instant: the kernel's tick counter and wall clock
-were captured 0.328 s apart. Times derived from tick stamps were corrected
-using per-CPU tick records.
+The kernel's tick counter and wall clock were copied 0.328 s apart. Times read
+from tick stamps are corrected for it, using per-CPU tick records.
 ```
 
 Where no processor was idle, the plugin falls back on the connection records
@@ -425,14 +425,14 @@ and tells you:
 
 ```
 Copying this image went on for at least 646 s after the kernel's clock was
-read: the newest connection activity is that much later. Each connection is
-shown as it was when its own memory was copied, so rows are not all from the
-same moment.
+read. Rows are not all from the same moment: each connection is shown as it was
+when its own memory was copied.
 ```
 
 We found this on a public challenge image whose copy had taken 71 seconds:
 rows of connections that were in use during the copy came out dated 49.7
-days too early. Section 12.7 describes the test that now covers it.
+days too early. The [test report](test-report.md) (section 9) describes the test that now
+covers it.
 
 ### 5.7 A caution about clocks being changed
 
@@ -454,10 +454,9 @@ time it has spent suspended, and the plugin prints it when it is not zero,
 because it is the largest error this can cause:
 
 ```
-This machine has been suspended for 41 s in total since it started. The
-kernel's counters stand still during suspension, so whatever happened before
-a suspension is dated later than it happened, by the time spent suspended
-since then (at most 41 s). Times after the last resume are not affected.
+This machine has been suspended for 41 s in total since it started. Whatever
+happened before a suspension is dated later than it happened, by at most that
+much. Times after the last resume are not affected.
 ```
 
 Section 5.9 describes how the plugin notices a changed clock by itself.
@@ -531,7 +530,7 @@ other way than from the clock. The commonest, SYN cookies, the plugin
 recognises (section 5.10). Another is a socket that was disconnected and
 connected again: its numbers go on from before. The plugin recognises that
 from kernel 6.6, and on any kernel for a socket that listened first or was
-made by accepting (as above), and gives no opening time. The kernel notes list the others.
+made by accepting, and gives no opening time. The kernel notes list the others.
 
 ### 5.9 Two clocks that disagree: noticing that the clock was set
 
@@ -550,37 +549,35 @@ window it happened in:
 
 ```
 The opening times of 12 connection(s) lie the same amount too long before
-their handshakes. Most likely the wall clock was set after they were opened:
-it has since been moved forward by between 97.004 and 100.004 s, or back by
-between 174.874 and 177.874 s, or either plus a multiple of 274.878 s. The
-change came after 2026-12-13T03:47:37.209090+00:00 and before
-2026-12-13T03:47:44.288090+00:00. (Otherwise their sequence numbers continue
-those of earlier connections on the same address pairs: ports reused at a
-steady pace, each within a minute of a connection this side closed.) ...
-No opening time is given for these connections, and the other times of
-anything that old are in terms of the present setting, not of the clock as
-it read then.
+their handshakes or first packets. No opening time is given for them. Most
+likely the wall clock was set after they were opened: moved forward by between
+96.861 and 100.004 s, or back by between 174.874 and 178.017 s, or either plus
+a multiple of 274.878 s. The change came after 2026-12-13T03:47:37.066232+00:00
+and before 2026-12-13T03:47:44.288090+00:00. Other times from before it are by
+the clock as now set: allow for that when matching them to logs. (Ports reused
+at a steady pace, or first packets held up, can look the same.)
 ```
 
-That is from a test (section 12.8) in which the clock was set forward by
+That is from a test ([test report](test-report.md), section 10) in which the clock was set forward by
 100 seconds between two groups of connections. The size is a range because
 each handshake took some time, up to a few seconds; the window runs from
 the latest moment the last of the old connections can have been opened to
 the handshake of the first one opened afterwards. After a suspension the
 same warning adds "This matches the 41 s the machine spent suspended."
 
-The bracketed sentence names the one other way to get the same pattern: a
+The bracketed sentence names the other ways to get the same pattern. A
 client that reconnects from the same port within a minute of this machine
 closing the previous connection on it continues that connection's numbers,
 so its opening seems to lie the reconnection interval before its handshake.
 A load test that cycles through its ports can do that for many connections
-at once.
+at once. And a machine short of memory can hold up a first packet after its
+number was chosen.
 
 For those connections no opening time is printed, and you know that the
 dates of anything that old are in terms of today's clock, not of the clock a
 log file was written with.
 
-We did not go looking for this. A public challenge image (section 12.5)
+We did not go looking for this. A public challenge image ([test report](test-report.md), section 8)
 produced one connection whose opening lay 5.159 seconds before its handshake.
 The same image holds the machine's own log lines: its time service had
 synchronised the clock for the first time between that connection and the
@@ -606,10 +603,12 @@ allows) and says how likely a coincidence was. For each one it finds it
 prints
 
 ```
-1 connection(s) were accepted from a SYN cookie: when the first packet of
-each arrived, the listener's queue of half-open connections was full ...
-By local port: 51899 (1). 127.0.0.1:51899 < 127.0.0.1:32944 in the minute
-from 2026-12-12T02:10:18.848171+00:00
+1 connection(s) were accepted from a SYN cookie: the listener's queue of
+half-open connections was full when each arrived (many requests at once, or a
+queue of length zero), or this system uses cookies always. No opening time is
+given for them, as a cookie holds only the minute. By local port: 51899 (1).
+127.0.0.1:51899 < 127.0.0.1:32944 in the minute from
+2026-12-12T02:10:18.848171+00:00
 ```
 
 and gives that connection no opening time. Two uses:
@@ -641,7 +640,7 @@ are generated from the debugging information that distributions publish for
 their kernels.
 
 The plugin never assumes a position. It asks the symbol file for each member
-by name. If a member does not exist in this kernel, that column is empty, and
+by name. If a member does not exist in this kernel, that column shows `-`, and
 where a member has moved between versions the plugin knows both places. This
 is how one plugin covers kernels from 2011 to today, 32-bit and 64-bit, Intel
 and Arm (section 12).
@@ -707,13 +706,13 @@ Not every live connection is held by a program:
   it with no owner. Status: **ORPHAN**.
 - The kernel itself opens connections for its own use: a network file
   system's connection to its server, for example. It marks a connection it
-  makes for itself, and from kernel 4.11 the plugin reads that mark.
-  Status: **KERNEL**.
-- A connection can be alive with no descriptor in any process and no such
-  mark. A program can put a descriptor into a message to another local
-  program and close its own copy; until the message is collected, the
-  connection belongs to nobody. Status: **UNOWNED**. (Before kernel 4.11 the
-  kernel's own connections show as UNOWNED too.) The plugin finds owners
+  makes for itself, and the plugin reads that mark. (Before kernel 4.11 there
+  is no mark; such a connection is known by having no open file, which a
+  program's always has.) Status: **KERNEL**.
+- A connection can be alive with no process holding it and no such mark: its
+  descriptor is in a message waiting at a local socket that no process holds,
+  for example, or the process holding it was hidden from both of the kernel's
+  process lists. Status: **UNOWNED**. The plugin finds owners
   through the kernel's list of processes and, where that misses one, its
   table of process IDs: a rootkit hides a process by taking it off the list,
   and the plugin names any it finds that way in a warning. One taken out of
@@ -933,12 +932,16 @@ remote port and the counters (the byte counters since kernel 5.3, the segment
 counters since 5.6).
 
 What survives is still useful: the remote *address*, the local port, and the
-time stamps. The plugin shows such a row with remote port 0 and zero counters.
+time stamps. The plugin shows such a row with remote port 0 and `-` for the
+counters, since a wiped count says nothing of what the connection carried.
 Read it as "a connection to this address was aborted at about this time".
+An attempt to connect that failed goes through the same routine. The kernel sets
+the time stamps only once a handshake is complete, so a row with none of them may
+be such an attempt.
 
 ### 7.6 How long remnants last
 
-This was measured, not assumed (section 12.4). The answer depends on what the
+This was measured, not assumed ([test report](test-report.md), section 6). The answer depends on what the
 machine does next, not on the clock.
 
 A freed slot is reused when a new connection needs one. Beyond that, when all
@@ -947,14 +950,14 @@ the general memory pool, where anything can claim and erase it.
 
 | Situation | What survived |
 |---|---|
-| 40 connections close among 600 that stay open, nothing else happens | 40, 40 and 39 of 40 in three runs |
+| 20 connections (40 ends) close among 300 that stay open, nothing else happens | 40, 40 and 39 of 40 in three runs |
 | ... then 100 new connections come and go, one at a time | 34, 34, 38 of 40 |
 | ... then 2,000 new connections, one at a time | 3, 0, 10 of 40 |
 | ... then 2,000 new connections, 8 or more at a time | 0 of 40 |
-| 400 connections close at once on a quiet machine, capture immediately | 375 of 400 |
+| 200 connections (400 ends) close at once on a quiet machine, capture immediately | 375 of 400 |
 | ... the same machine left alone for 1, 10 and 30 minutes | 335 of 400 each time |
 | ... after 60 minutes | 179 of 400 |
-| 400 close, then more than 400 new ones are open at the same time | 0 of 400 |
+| 200 close, then 2,000 new ones come, 400 at a time | 0 of 400 |
 
 The first four rows run by run, with a fifth case of 10,000 new connections:
 
@@ -973,8 +976,8 @@ open** are always there, whatever the load.
 
 | Column | Where it comes from | Survives closing? |
 |---|---|---|
-| Owners | Descriptor tables: `PID/name/descriptor`, one entry per holder (`PID/name/R:S` for slot S of an io_uring ring at descriptor R, `rI:S` of registered ring I, `D<I` for the I-th file waiting at the Unix socket at descriptor D, `mem` for a mapping of its memory, `R~` for a request waiting in ring R, `~T` for thread T waiting in a system call) | No |
-| UID | The user id recorded in the socket when it was created | Yes |
+| Owners | Every place a process can hold a socket, as `PID/name/place`: a descriptor's number, or one of the other places the [reference](reference.md#owner-notation) lists | No |
+| UID | The user id recorded in the socket when it was created | Yes, from kernel 4.10 (before, it is kept beside the socket and goes when the program closes it) |
 | Cgroup | The control group of the creating process | Yes, while that group still exists |
 | NetNS | The network namespace the socket belongs to | Yes |
 
@@ -1078,11 +1081,11 @@ exists for it any more, and it is in none of the kernel's tables.
 
 ```
 Status  Local            Remote       State  Sent  Acked  Last Data Sent  Last Activity
-FREED   127.0.0.1:45707  127.0.0.1:0  CLOSE  0     0      08:18:12.529    08:23:13.735
+FREED   127.0.0.1:45707  127.0.0.1:0  CLOSE  -     -      08:18:12.529    08:23:13.735
 ```
 
-Remote port 0 and zero counters mean the connection was reset by this side
-(section 7.5). The remote address and the times are real.
+Remote port 0 means the connection was reset by this side, which wiped its
+counters (section 7.5). The remote address and the times are real.
 
 **When a connection was opened**
 
@@ -1105,19 +1108,8 @@ machine had been running for six minutes, so one period earlier
 (02:12:47.648) is also possible, and Exact is False. The test program's own
 record says its connect() call returned at 02:17:22.530.
 
-**How an analyst uses it**
-
-| Question | Where to look |
-|---|---|
-| How much left this machine, and to where? | Sort by Bytes Acked. Group by remote address |
-| Which program sent it? | Owners for open connections; Cgroup and UID for closed ones |
-| Is this implant active or dormant? | Last Data Sent and Last Data Received on its connection |
-| Was anything talking just before we captured? | TIMEWAIT and FREED rows, by Last Activity |
-| When did the attacker's inbound session start? | Opened By where its Exact is true; otherwise Established By where its Exact is true, or a FREED request row |
-| Was the clock changed, or the machine suspended, before the capture? | The warnings (sections 5.7 and 5.9) |
-| Was a service flooded with connection requests? | The SYN cookie warning (section 5.10) |
-| Is anything hidden? | PENDING, ORPHAN, KERNEL and UNOWNED rows have no descriptor by design, and an UNLINKED row is in none of the kernel's tables (one a program holds was taken out of them, as by a rootkit); check each (a KERNEL row should be one the machine's setup explains, such as a file system it mounts over the network) |
-| Is part of the image missing? | Warnings that something "could not be read from the image" (section 11) |
+The [cookbook](cookbook.md) has the commands for the questions an investigation
+usually asks.
 
 ---
 
@@ -1131,7 +1123,7 @@ The kernel keeps a small ledger for each thread of each program:
 |---|---|
 | RChar / WChar | Bytes passed through the `read` and `write` family of requests, to anything: files, pipes, terminals, sockets |
 | SysCR / SysCW | How many such requests were made |
-| Read Bytes / Write Bytes | Bytes that actually had to come from or go to a disk |
+| Read Bytes / Write Bytes | Bytes that had to come from a disk, and bytes accepted for writing to one |
 | Cancelled Write Bytes | Bytes written and then discarded before reaching the disk (the file was deleted or truncated) |
 
 **Inheritance is the useful part.** When a thread exits, its ledger is added
@@ -1166,10 +1158,10 @@ reads it from the kernel's own list of state names, the one
 `/proc/<pid>/status` uses. A program whose first thread has exited while
 another thread still runs has not exited, and is listed as a live program
 (`linux.pslist` leaves it out, and even `/proc/<pid>/fd` shows it holding
-nothing; section 12.11). A program caught at the moment its parent collects
+nothing). A program caught at the moment its parent collects
 it is left out: its totals may already be in the parent's. Where part of a program's record is missing from
 the image, its totals are shown as N/A rather than as a sum that leaves
-something out, and a warning names the program (section 12.10).
+something out, and a warning names the program.
 
 ---
 
@@ -1183,7 +1175,7 @@ something out, and a warning names the program (section 12.10).
 - Counters are per connection. A program that opens a new connection per
   request spreads its traffic over many short-lived records.
 - Kernels before 4.1 have no byte counters (section 4).
-- Dates depend on the machine's clock at capture (section 5.6). A clock
+- Dates depend on the machine's clock at capture (section 5.7). A clock
   that was set, or a machine that slept, before the capture is reported but
   not corrected for (sections 5.7 and 5.9).
 - The opening time needs kernel 4.1 or later, except for an attempt still
@@ -1205,14 +1197,14 @@ something out, and a warning names the program (section 12.10).
   something the plugins need (a program's list of open files, a
   connection record, a piece of the kernel's tables of connections and listeners, the
   kernel's clock), they say so in a warning and show what depends on it as
-  N/A rather than guessing (section 12.10). A connection whose record is
+  N/A rather than guessing. A connection whose record is
   in the missing part cannot be listed at all.
 
 **How an attacker can defeat it**
 
 | Action | Effect | Privilege needed |
 |---|---|---|
-| Abort connections instead of closing them | Counters and remote port of the closed connection are wiped; address and times remain | None |
+| Abort connections instead of closing them | Counters and remote port of the closed connection are wiped (the counters show as `-`); address and times remain | None |
 | Open many connections after the fact | Remnants are overwritten | None |
 | Use UDP, or tunnel inside another process's connection | Traffic is counted elsewhere or not at all | None |
 | Park the descriptor in an unreceived local message | The connection leaves every process's table. It is still found, with its counters, and credited to whoever holds the receiving socket | None |
@@ -1241,208 +1233,40 @@ removed.
 Every statement above about what a number means was checked against a running
 system, not taken from documentation.
 
-### 12.1 Ground truth
-
 A test program runs inside a virtual machine and creates connections of every
 kind the plugin must handle: open ones, half-closed ones, one waiting to be
 picked up, one orphaned, ones in a container's namespace, one shared by two
-processes, one using kernel TLS, one using Multipath TCP, IPv4 and IPv6, and
-about a hundred that are closed in different ways. Each carries a byte count
-chosen to be unmistakable (11,111 one way and 2,222 the other, and so on).
+processes, IPv4 and IPv6, and about a hundred that are closed in different ways.
+Each carries a byte count chosen to be unmistakable (11,111 one way and 2,222 the
+other, and so on).
 
 Just before leaving each connection alone, the program asks the kernel for its
 official statistics (the same ones `ss -ti` prints) and writes them down. Then
 the virtual machine is frozen and its memory copied. The plugin runs on the
 copy, and a checker compares every row with what was written down: counters
 must match exactly, times to within 60 milliseconds, and owner, state,
-namespace and cgroup exactly.
-
-A second, independent check compares against the system's own `ss` listing of
-every connection on the machine, and for the second plugin against
+namespace and cgroup exactly. A second check compares with the system's own
+`ss` listing of every connection, and for the second plugin with
 `/proc/<pid>/io` of every process.
 
-### 12.2 Kernels and machines
+The checker is tested too. A stored, passing result is spoiled in 52 different
+ways (a byte count off by one, a wrong owner, a time shifted, a row missing), and
+the checker must object to each. It does.
 
-The full check passes on 20 systems with kernels from 3.10 (the Red Hat 7
-kernel, first released in 2014) to 7.3: Ubuntu 14.04 to 26.10, Debian 10 to
-13, CentOS 7 and AlmaLinux 8, 9 and 10, including two 32-bit systems and one
-64-bit Arm system. In total more than 5,000 individual checks pass and none
-fails. The plugin code is the same for all of them. The table is in `test-report.md`.
+The [test report](test-report.md) has the results, and these cases besides:
 
-### 12.3 Layouts
-
-Separately from running systems, the plugin's reading of the kernel's
-structures is checked against 157 published symbol files (kernels 2.6.39 to
-7.3; Ubuntu, Debian, Kali, AlmaLinux, Rocky, CentOS; generic, cloud and
-realtime builds; 32-bit and 64-bit, and one Arm). For each, a test builds an
-artificial connection record with known contents at that kernel's positions,
-decodes it, and checks every value, then corrupts one member at a time and
-checks that the record is rejected. All pass.
-
-The checker itself is tested the same way: a stored, passing result is
-deliberately corrupted in 52 different ways (a byte count off by one, a wrong
-owner, a time shifted, a row missing) and the checker must object to each. It
-does.
-
-### 12.4 Images taken from running machines
-
-Five test machines (kernels 3.10, 4.19, 6.1 and 6.8, and 6.8 on Arm) were
-captured from the inside with AVML, a standard acquisition tool, while the
-test connections were open. The same comparison with the ground truth is then
-run on that image. All checks pass on all five. These runs are what exposed
-the two problems described in sections 5.6 and 6.4, neither of which can
-appear in an image of a paused machine.
-
-### 12.5 Images we did not make
-
-The Volatility project publishes a Linux memory image that it uses to test
-its own code (Debian 7, kernel 3.2, captured in June 2014). It has no ground
-truth, so the plugin is compared with what core Volatility plugins report for
-the same image:
-
-- The 30 open TCP sockets and their owners are the same as `linux.sockstat`
-  lists.
-- The one established connection is an SSH session. The shell history that
-  core Volatility recovers from that session's shell shows the last command
-  typed at 13:00:17. The plugin dates the connection's last data at
-  13:00:17.76.
-- Six closed connections are recovered, among them two file-sharing (SMB)
-  connections from another machine that ended two and a half hours before the
-  capture. This kernel has no byte counters, so those rows have times only.
-- `linux.procio` shows a shell whose exited children wrote 354 MB. The image
-  is 512 MB; that shell is very likely where the memory capture was run.
-
-A second image comes from a public training exercise (the 13Cubed Linux
-memory forensics challenge: an Ubuntu 22.04 desktop, kernel 6.5, 4 GB):
-
-- The 13 open TCP sockets and their owners match `linux.sockstat`.
-- The shell history shows the command `subl index.html` at 20:02:53. The
-  plugin shows the editor's first connection established at 20:02:55.6.
-- 137 closed connections are recovered with byte counts, user id and cgroup,
-  reaching back 16 minutes. Every one belongs to the browser's cgroup or to
-  the network manager.
-- No connection is reported as hidden.
-
-Four more public challenge images, run one at a time and deleted after:
-
-- **FCSC 2020** (a French national challenge; Debian, kernel 5.4, 1.3 GB).
-  The 39 open connections and their owners match `linux.sockstat`. The two
-  published answers that concern the network are found in the plugin's
-  output. 25 connections have an exact handshake time and an opening time;
-  all 25 opening times lie just before their handshake (the middle value of
-  the difference is below a tenth of a millisecond). The copy of this image
-  took 71 seconds while the machine ran on; this is the image that showed the
-  problem described in section 5.6, and its fix.
-- **The Art of Memory Forensics, samples 2 and 6** (Debian 7, kernel 3.2,
-  2014; published with answers). Sample 2: the listing of connections given
-  in the book's answers is reproduced exactly (13 of 13), 76 closed
-  connections are recovered reaching back more than three hours, and so are
-  35 connection attempts that were still waiting for an answer, each resent
-  between one and five times. Sample 6 (a machine with a
-  rootkit that hides a network port): the two listening sockets match
-  `linux.sockstat`, and one closed SSH session is recovered.
-- **SSTIC 2020** (a French conference challenge; Debian 10, kernel 4.19).
-  An SSH session, 22.4 MB received from 192.168.57.6 by user 1000, and a
-  backup script that wrote 97.5 MB. The SSH connection's opening time lies
-  5.159 s before its handshake time, which is how the plugin noticed that
-  the clock had been set in between (section 5.9). The image's own system
-  log confirms it: the time service synchronised the clock for the first
-  time after that connection was opened. A second, independent measure from
-  the kernel's log gives 5.171 s.
-
-### 12.6 Persistence
-
-The survival figures in section 7.6 come from repeated runs of the same test
-program with a phase of new connections or other activity after the closes,
-three runs per case.
-
-### 12.7 Copies that take minutes
-
-A test machine was made to keep 300 connections and, while its memory was
-being copied, to send data on each of them once more, while the copying was
-paused six times. So every connection exists in the image
-in either its earlier or its later state, depending on whether it was copied
-before or after its second exchange, and both states are recorded. The
-plugin must show each in one of its two true states, with that state's
-times. With the copy running on for 129 seconds past the kernel's clock
-(kernel 6.8) and for 646 seconds (kernel 3.10), all 600 connection ends are
-right. The plugin as it was before the fix described in section 5.6 got 762
-and 1,286 of these checks wrong.
-
-### 12.8 Clocks that were changed
-
-A test machine opened six connections, then had its clock set forward 100
-seconds, set back 40 seconds, left alone, or was suspended for 40 seconds,
-then opened six more. In each case the plugin gave no
-opening time for the first twelve connection ends and the exact one for the
-last twelve, and it reported the change as 99.997 s forward, 40.005 s back,
-nothing, and 40.996 s forward "which matches the 41 s the machine spent
-suspended".
-
-### 12.9 SYN cookies
-
-A test machine was set to answer every connection request with a SYN cookie,
-opened six IPv4 and six IPv6 connections (half of them with data both ways),
-was set back to normal and opened twelve more. On
-kernel 6.8 and on Red Hat's 3.10, which use two different scrambling
-methods, the plugin named all twelve cookie connections, with the right
-minute, and none of the others.
-
-### 12.10 Memory missing from the image
-
-One page (4,096 bytes) at a time was left out of a copy of a real capture:
-the page holding a program's list of open files, the
-page holding a connection record, the page holding the kernel's clock, the
-page holding one of its network namespaces, the page holding one of a
-program's threads, the page holding a program that had started five
-others, the page holding the parts of a Multipath TCP connection, the page holding the
-running thread of a program whose first thread had ended, the page holding
-the end of a connection record that no program holds, the page just
-after a program's local (non-network) socket, and (on two kernels) the page
-just after a TIME_WAIT record that ends close before it.
-Each time, the plugins named what they could not read and which programs
-it concerns, and showed the values that depend on it as N/A; where what was
-lost is a connection's owner, the warning says the connection may be shown
-as UNOWNED, as it then is. Every other row was exactly as on the full
-image. The same test on the
-plugins as they were before this reporting was added shows the values
-quietly wrong instead: a program with a missing list counted as holding
-no connections, blank times with no reason given, the connections of a
-namespace whose record was missing left out, a program's read and write
-totals that left out two of its four threads, and the five programs that
-the missing one had started left out too, their connections shown as
-nobody's; the program whose running thread was missing marked as a
-zombie holding no connections; the connection whose record ran into the
-missing page left out with no word; the program whose local socket
-ran up to it named as unreadable, though it holds no network connection;
-and the TIME_WAIT record, all of which was in the image, left out and
-counted as unreadable.
-
-### 12.11 A program whose first thread has ended
-
-A program's first thread can end while its other threads go on. The
-kernel keeps that thread in the list of programs, marked as exited, until
-the last one ends, and the record of the program's open files goes with it.
-The test (on Ubuntu 24.04 and on CentOS 7, whose
-older kernel keeps a program's threads in a list of a different kind) is
-such a program holding a connection. On CentOS 7 even `ps` gets it wrong,
-calling the running program "defunct". Both plugins list it, with its connection and the read and
-write totals that `/proc` gave just before the copy. Before this was
-handled, it was left out, as `linux.pslist` leaves it out, and its
-connection was shown as nobody's. On two images taken from running
-machines, a program that had really exited was found with a record that
-another program had already taken over; the plugins tell the two cases apart by
-looking for a thread of the same program that is still running.
-
-### 12.12 Zombies
-
-The test starts a child that writes and reads back 7,000
-bytes and exits; its parent does not collect it. It ran on Ubuntu 24.04
-(6.8) and on CentOS 7 (3.10), whose kernels mark a zombie with different
-numbers. On both, `linux.procio` lists the zombie, marked as one, with the
-final totals that `/proc/<pid>/io` gave for it; before this it was in no
-row. This, and the tests of sections 12.11 and the shared descriptor
-table, are checked against what each guest reported.
+| Case | Section of the report |
+|---|---|
+| 20 systems with kernels from 3.10 to 7.3 | 4 |
+| Structure layouts of 157 kernel builds | 5 |
+| How long closed connections last | 6 |
+| Images taken from running machines | 7 |
+| Six public images made by others | 8 |
+| Copies that take minutes | 9 |
+| A clock that was set, a machine that slept | 10 |
+| SYN cookies, and a real flood | 11, 12 |
+| Damaged memory | 14 |
+| Pages missing from the image, zombies, a program whose first thread has ended | 1 |
 
 ---
 
@@ -1464,7 +1288,7 @@ table, are checked against what each guest reported.
 | lhash | The kernel's table of listening TCP sockets, used to find the listener for a new connection |
 | synq | A listener's queue of connection requests answered but not completed; where requests wait before kernel 4.4 |
 | Memory image | A file holding a copy of all of a machine's RAM at one moment |
-| N/A | Not available: the value could not be read or does not exist on this kernel. Never a stand-in for zero |
+| N/A, `-` | No value. `-`: it could not be read, or this kernel does not keep it. `N/A`: the column does not apply to this row. Neither stands for zero |
 | Namespace | A private view of a resource; a network namespace is a private network stack |
 | Page | The unit memory is handled in, 4,096 bytes on most machines; an image can lack some pages |
 | PID | Process ID |

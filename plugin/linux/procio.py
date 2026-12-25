@@ -99,14 +99,14 @@ class ProcIO(plugins.PluginInterface):
             ),
             requirements.ListRequirement(
                 name="pid",
-                description="Only show these process IDs",
+                description="Show only these process IDs",
                 element_type=int,
                 optional=True,
             ),
             requirements.BooleanRequirement(
                 name="no_sockets",
-                description="Leave out the TCP totals of the sockets each process "
-                "holds open (shown as N/A)",
+                description="Leave out the TCP columns (shown as N/A), and do not "
+                "read the sockets",
                 optional=True,
                 default=False,
             ),
@@ -192,18 +192,18 @@ class ProcIO(plugins.PluginInterface):
         return result
 
     def _generator(self):
+        """A row for each process, then warnings of what is missing."""
         filter_func = pslist.PsList.create_pid_filter(self.config.get("pid"))
-        socket_totals: Optional[SocketTotals] = None
+        socket_totals: SocketTotals = {}
+        # what a process not in those holds: not known, or (once counted) none
+        other_sockets = (None, None, None)
         if not self.config.get("no_sockets"):
             try:
-                socket_totals = self._socket_totals()
+                socket_totals, other_sockets = self._socket_totals(), (0, 0, 0)
             except exceptions.VolatilityException as error:
                 vollog.warning(
                     "TCP totals are not available (shown as N/A): %s", reason(error)
                 )
-
-        def shown(value: object):
-            return renderers.NotAvailableValue() if value is None else value
 
         unknown_start: List[int] = []
         unread_io: List[int] = []
@@ -216,9 +216,9 @@ class ProcIO(plugins.PluginInterface):
         off_the_list = netflow_owners.processes_off_the_list(self, processes)
         if netflow_owners.zombie_state(vmlinux) is None:
             vollog.warning(
-                "Zombies (processes that have exited and not been collected) "
-                "cannot be told apart on this kernel: its names for task states "
-                "are not in its symbols or the image. They are not listed."
+                "Zombies (exited processes not yet collected by their parent) are "
+                "not listed: the kernel's names for task states are not in its "
+                "symbols or the image."
             )
         for task in processes + off_the_list:
             if filter_func(task):
@@ -234,31 +234,41 @@ class ProcIO(plugins.PluginInterface):
             start_time = netflow_owners.process_start(task, boot_ns)
             if start_time is None:
                 unknown_start.append(pid)
-            if socket_totals is None:
-                sockets = (None, None, None)  # not counted
-            else:
-                sockets = socket_totals.get(pid, (0, 0, 0))
+            row = (
+                pid,
+                ppid,
+                utility.array_to_string(task.comm),
+                netflow_owners.has_exited(task),
+                start_time,
+                threads,
+                *(total[name] for name in IOAC_FIELDS),
+                *(exited[name] for name in EXITED_FIELDS),
+                *socket_totals.get(pid, other_sockets),
+            )
             yield (
                 0,
-                (
-                    pid,
-                    shown(ppid),
-                    utility.array_to_string(task.comm),
-                    shown(netflow_owners.has_exited(task)),
-                    shown(start_time),
-                    shown(threads),
-                    *(shown(total[name]) for name in IOAC_FIELDS),
-                    *(shown(exited[name]) for name in EXITED_FIELDS),
-                    *(shown(value) for value in sockets),
+                tuple(
+                    renderers.NotAvailableValue() if value is None else value
+                    for value in row
                 ),
             )
         netflow_owners.warn_of_processes_off_the_list(off_the_list)
         if not whole:
             vollog.warning(
-                "Some processes could not be read from the image (the kernel's list "
-                "of processes is broken, or a process's record is not all there), "
-                "and are not listed."
+                "Some processes could not be read from the image, and are not "
+                "listed. linux.psscan may find them."
             )
+        self._report_unread(unknown_parent, unread_io, unknown_start, boot_ns)
+
+    @staticmethod
+    def _report_unread(
+        unknown_parent: List[int],
+        unread_io: List[int],
+        unknown_start: List[int],
+        boot_ns: Optional[int],
+    ) -> None:
+        """Names the processes (by PID) shown with something N/A that every
+        process has."""
         if unknown_parent:
             vollog.warning(
                 "The parents of %d process(es) could not be read from the image "

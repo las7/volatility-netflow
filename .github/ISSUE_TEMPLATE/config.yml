@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Troubleshooting
+    url: https://github.com/las7/volatility-netflow/blob/main/docs/troubleshooting.md
+    about: Missing symbol table, no rows, no owners, columns of "-", times that do not match.
   - name: Security problem
     url: https://github.com/las7/volatility-netflow/security/advisories/new
     about: Report a crash, hang or wrong output caused by a crafted image privately.

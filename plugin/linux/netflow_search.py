@@ -10,7 +10,7 @@ overwritten.  It also tells an object from a copy of one.
 """
 
 import collections
-from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from volatility3.framework import exceptions, interfaces, objects
 from volatility3.framework.objects import utility
@@ -75,27 +75,24 @@ class PointerScanner(interfaces.layers.ScannerInterface):
 
     def __init__(self, needles: List[bytes], byteorder: str = "little") -> None:
         super().__init__()
-        # (bytes searched for, where they start in a pointer, the pointers'
-        # width, pointers they stand for)
-        self._searches: List[Tuple[bytes, int, int, Set[bytes]]] = []
+        self._width = len(needles[0])
+        # (bytes searched for, where they start in a pointer, pointers they
+        # stand for)
+        self._searches: List[Tuple[bytes, int, Set[bytes]]] = []
         lead = 2 if byteorder == "little" else 0
         shared: Dict[bytes, Set[bytes]] = collections.defaultdict(set)
         for needle in needles:
-            if len(needle) == 8:
-                shared[needle[lead : lead + 6]].add(needle)
-            else:
-                self._searches.append((needle, 0, len(needle), {needle}))
+            key = needle[lead : lead + 6] if self._width == 8 else needle
+            shared[key].add(needle)
         for key, pointers in shared.items():
             if len(pointers) > 1:
-                self._searches.append((key, lead, 8, pointers))
-            else:
-                self._searches.extend(
-                    (pointer, 0, 8, {pointer}) for pointer in pointers
-                )
+                self._searches.append((key, lead, pointers))
+            else:  # (no other shares those bytes: searched for whole)
+                self._searches.append((*pointers, 0, pointers))
 
     def __call__(self, data: bytes, data_offset: int) -> Iterator[Tuple[int, bytes]]:
-        hits = []
-        for key, lead, width, pointers in self._searches:
+        hits, width = [], self._width
+        for key, lead, pointers in self._searches:
             at = data.find(key, lead)
             while 0 <= at - lead < self.chunk_size:
                 pointer = data[at - lead : at - lead + width]
@@ -110,6 +107,10 @@ class SocketSearch(KernelMemory):
     """The part of NetFlow that finds TCP objects in the kernel's tables and in
     physical memory, and tells them from copies."""
 
+    # For each established hash walked, its mask and the buckets whose chains
+    # were broken off.
+    _lost_chains: Sequence[Tuple[int, List[int]]] = ()
+
     def _slab_geometry(self) -> Dict[Tuple[str, int], List[SlabRule]]:
         """Where objects can sit in the slabs of the TCP caches (see fits_slab).
 
@@ -122,7 +123,17 @@ class SocketSearch(KernelMemory):
         and time-wait entries by address family, requests by the operations
         that made them (Multipath TCP's among them).
         """
-        caches: List[Tuple[Tuple[str, int], object]] = []
+        rules: Dict[Tuple[str, int], List[SlabRule]] = collections.defaultdict(list)
+
+        def add(kind: str, owner: int, cache) -> None:
+            # (a cache that cannot be read costs its own rule only)
+            try:
+                rule = cache and self._slub_rule(cache.dereference(), self._page_size)
+            except READ_ERRORS:
+                return
+            if rule:
+                rules[kind, owner].append(rule)
+
         # the operations that make requests: each descriptor's (IPv6's may be
         # a module's), and Multipath TCP's, which none names
         request_ops = set(self._symbol_addresses(OPERATION_TABLES["rsk_ops"][1]))
@@ -130,9 +141,9 @@ class SocketSearch(KernelMemory):
             family = self._tcp_protos[proto_address]
             try:
                 proto = self._kernel_object("proto", proto_address)
-                caches.append((("sock", family), proto.slab))
+                add("sock", family, proto.slab)
                 if proto.has_member("twsk_prot") and proto.twsk_prot:
-                    caches.append((("timewait", family), proto.twsk_prot.twsk_slab))
+                    add("timewait", family, proto.twsk_prot.twsk_slab)
                 if proto.has_member("rsk_prot") and proto.rsk_prot:
                     # (as values read from an object hold it: a pointer the
                     # framework gives has only the address bits)
@@ -144,21 +155,9 @@ class SocketSearch(KernelMemory):
         for address in request_ops:
             try:
                 ops = self._kernel_object("request_sock_ops", address)
-                caches.append((("request", address), ops.slab))
+                add("request", address, ops.slab)
             except READ_ERRORS:
                 continue
-        rules: Dict[Tuple[str, int], List[SlabRule]] = {}
-        seen: Set[Tuple[Tuple[str, int], int]] = set()
-        for key, pointer in caches:
-            try:
-                if not pointer or (key, int(pointer)) in seen:
-                    continue
-                seen.add((key, int(pointer)))
-                rule = self._slub_rule(pointer.dereference(), self._page_size)
-            except READ_ERRORS:
-                continue
-            if rule is not None:
-                rules.setdefault(key, []).append(rule)
         return rules
 
     @staticmethod
@@ -223,8 +222,9 @@ class SocketSearch(KernelMemory):
         if not whole and not found:
             vollog.warning(
                 "The symbol file lacks %s (built as a module), and the kernel's list "
-                "of protocols, where it is found instead, could not be read in full: "
-                "connections of that kind may be missing.",
+                "of protocols, which has it too, could not be read in full. IPv6 "
+                "connections, and IPv4 ones accepted by an IPv6 listener, may be "
+                "missing.",
                 symbol,
             )
         return found
@@ -254,8 +254,8 @@ class SocketSearch(KernelMemory):
             vollog.warning(
                 "The kernel's list of network namespaces is broken in the image: "
                 "%d namespace(s) read, those at the break missing. NetNS is N/A "
-                "for connections in a missing one, and on 6.1 and later, "
-                "connections in a namespace with a table of its own may be missing.",
+                "for connections in a missing one; on 6.1 and later, some of those "
+                "connections may be missing too.",
                 len(result),
             )
         return result
@@ -268,24 +268,18 @@ class SocketSearch(KernelMemory):
             addresses.append(
                 self._norm(self._vmlinux.get_absolute_symbol_address("tcp_hashinfo"))
             )
-        try:
-            ipv4_type = self._vmlinux.get_type("netns_ipv4")
-        except exceptions.SymbolError:
-            return addresses
-        if not ipv4_type.has_member("tcp_death_row"):
-            return addresses
         for net_address in self._netns_by_pointer:
             try:
-                net = self._kernel_object("net", net_address)
-                death_row = net.ipv4.tcp_death_row
-                if hasattr(death_row, "dereference"):  # a pointer on 5.17-6.0
-                    death_row = death_row.dereference()
-                if death_row.has_member("hashinfo"):
-                    address = self._norm(int(death_row.hashinfo))
-                    if address and address not in addresses:
-                        addresses.append(address)
-            except exceptions.InvalidAddressException:
+                ipv4 = self._kernel_object("net", net_address).ipv4
+                if not ipv4.has_member("tcp_death_row"):
+                    break  # an older kernel: the global one is all there is
+                # (tcp_death_row is a pointer on 5.17-6.0, followed as read)
+                address = self._norm(int(ipv4.tcp_death_row.hashinfo))
+            except READ_ERRORS:
                 gaps["network namespace(s)"] += 1
+                continue
+            if address and address not in addresses:
+                addresses.append(address)
         return addresses
 
     def _walk_established_hash(self, gaps: Dict[str, int]) -> Iterator[int]:
@@ -295,32 +289,29 @@ class SocketSearch(KernelMemory):
         requests (before, see _walk_request_queues).  Parts that are not in
         the image are counted in ``gaps`` (see _report_table_gaps).
         """
-        try:
-            bucket_size = self._vmlinux.get_type("inet_ehash_bucket").size
-        except exceptions.SymbolError:
-            gaps["table(s)"] += 1
-            return
+        self._lost_chains = []
         for hashinfo_address in self._hashinfo_addresses(gaps):
             try:
+                bucket_size = self._vmlinux.get_type("inet_ehash_bucket").size
                 hashinfo = self._kernel_object("inet_hashinfo", hashinfo_address)
                 table = int(hashinfo.ehash)
                 bucket_count = int(hashinfo.ehash_mask) + 1
-            except exceptions.InvalidAddressException:
+            except READ_ERRORS:
                 gaps["table(s)"] += 1
                 continue
-            yield from self._walk_table(table, bucket_count, bucket_size, gaps)
+            lost: List[int] = []
+            self._lost_chains.append((bucket_count - 1, lost))
+            yield from self._walk_table(
+                table, bucket_count, bucket_size, gaps, lost=lost
+            )
 
     def _walk_listening_hash(self, gaps: Dict[str, int]) -> Iterator[int]:
         """Yields the address of every listener in the listening hash.
 
-        Until 5.19 every listener is in ``listening_hash``, 32 buckets inside
-        ``tcp_hashinfo`` (from 4.17 in ``lhash2`` too, through another
-        member); from 5.19, and in Red Hat's 5.14 and Ubuntu's later 5.15,
-        only in ``lhash2``, which it points to.  A namespace's own
-        ``inet_hashinfo`` (6.1) is a copy of the global one with an ehash of
-        its own, so shares its ``lhash2``.  A bucket is a lock (from 4.16
-        with a count), then the head of a chain through ``skc_node`` or, at
-        the same place, ``skc_nulls_node``.
+        Until 5.19 that is ``listening_hash``, inside ``tcp_hashinfo``, then
+        ``lhash2``, which it points to and the namespaces' own tables (6.1)
+        share.  A bucket is a lock, then the head of its chain
+        (docs/kernel-notes.md, 3.2a).
         """
         try:
             bucket_size = self._vmlinux.get_type("inet_listen_hashbucket").size
@@ -331,18 +322,14 @@ class SocketSearch(KernelMemory):
                 ("nulls_head", "head"),
             )
             address = self._vmlinux.get_absolute_symbol_address("tcp_hashinfo")
-        except exceptions.SymbolError:
-            gaps["table(s)"] += 1
-            return
-        try:
-            hashinfo = self._kernel_object("inet_hashinfo", self._norm(address))
+            hashinfo = self._kernel_object("inet_hashinfo", address)
             if hashinfo.has_member("listening_hash"):
                 table = hashinfo.listening_hash.vol.offset
                 bucket_count = hashinfo.listening_hash.vol.count
             else:
                 table = int(hashinfo.lhash2)
                 bucket_count = int(hashinfo.lhash2_mask) + 1
-        except exceptions.InvalidAddressException:
+        except READ_ERRORS:
             gaps["table(s)"] += 1
             return
         yield from self._walk_table(table, bucket_count, bucket_size, gaps, head)
@@ -352,14 +339,9 @@ class SocketSearch(KernelMemory):
     ) -> Iterator[Tuple[int, Dict[str, object]]]:
         """Yields the address of every connection request waiting at one of
         ``listeners`` before 4.4, with the values it does not hold itself
-        (see SockDecoder.decode).
-
-        Before 4.4 a listener keeps its requests in a table of its own
-        (``listen_sock.syn_table``, chained through ``dl_next``), not in
-        ehash, and does not set their family, state, protocol or namespace
-        (4.1 sets the state; from 4.4 a request holds all four, as its
-        listener's).  An IPv6 listener takes IPv4 requests too, which have
-        IPv4's operations.
+        (see SockDecoder.decode).  Until then a listener keeps its requests
+        in a table of its own, not in ehash (docs/kernel-notes.md, 3.2b); an
+        IPv6 one takes IPv4 requests too, which have IPv4's operations.
         """
         try:
             table_at, link, ops_at = (
@@ -405,6 +387,7 @@ class SocketSearch(KernelMemory):
         gaps: Dict[str, int],
         head: Optional[int] = None,
         link: Optional[int] = None,
+        lost: Optional[List[int]] = None,
     ) -> Iterator[int]:
         """Yields the address of every object in a hash table of sockets.
 
@@ -413,28 +396,36 @@ class SocketSearch(KernelMemory):
         NULL or in an odd "nulls" value; given ``link``, where in an object
         its pointer to the next lies, each pointer is to the next object
         itself.  ``head`` is where in a bucket its chain's head is (None:
-        every word is one)."""
-        nulls_node = self._tcp.offset_of("nulls_node")
-        into, link = (nulls_node, nulls_node) if link is None else (0, link)
+        every word is one).
+
+        A chain that comes to an entry seen before, or whose next entry cannot
+        be read, is broken off.  In an established hash (``lost`` given) the
+        nulls value says which bucket a chain is of, and one that ends in
+        another's is broken off too: an entry on it had been freed and used
+        again when it was copied.  ``lost`` collects those buckets."""
+        into = 0
         if link is None:
-            return
+            into = link = self._tcp.offset_of("nulls_node")
         if not table or bucket_count <= 0 or bucket_count > (1 << 26):
             gaps["table(s)"] += 1  # not a real table
             return
         seen: Set[int] = set()
-        for node in self._bucket_heads(table, bucket_count, bucket_size, gaps, head):
-            hops = 0
-            while node and not node & 1 and hops < 100000:
+        for bucket, node in self._bucket_heads(
+            table, bucket_count, bucket_size, gaps, head
+        ):
+            while node and not node & 1:
                 address = self._norm(node - into)
                 if address in seen:
+                    node = None
                     break
                 seen.add(address)
                 yield address
                 node = self._word_at(node - into + link)
-                if node is None:
-                    gaps["chain(s) broken off"] += 1
-                    break
-                hops += 1
+            moved = lost is not None and node != (bucket << 1 | 1)
+            if node is None or moved:
+                gaps["chain(s) broken off"] += 1
+                if lost is not None:
+                    lost.append(bucket)
 
     @staticmethod
     def _report_table_gaps(gaps: Dict[str, int]) -> None:
@@ -443,8 +434,8 @@ class SocketSearch(KernelMemory):
         if gaps:
             vollog.warning(
                 "Parts of the kernel's tables of connections and listeners could not "
-                "be read from the image (%s). Those that no process holds, such as "
-                "TIME_WAIT, HALFOPEN, PENDING, ORPHAN and KERNEL ones, may be "
+                "be read from the image (%s). Connections no process holds "
+                "(TIMEWAIT, HALFOPEN, PENDING, ORPHAN, KERNEL, UNOWNED) may be "
                 "missing. --scan finds those still in memory, but shows the live "
                 "ones as UNLINKED.",
                 ", ".join(f"{count} {what}" for what, count in gaps.items()),
@@ -457,9 +448,10 @@ class SocketSearch(KernelMemory):
         bucket_size: int,
         gaps: Dict[str, int],
         head: Optional[int] = None,
-    ) -> Iterator[int]:
-        """Yields the non-empty chain heads of a hash table, and counts the
-        buckets that cannot be read in ``gaps``.
+    ) -> Iterator[Tuple[int, int]]:
+        """Yields the non-empty chain heads of a hash table, as ``(bucket's
+        number, head)``, and counts the buckets that cannot be read in
+        ``gaps``.
 
         The table has one bucket per possible hash value (a million on a large
         server) and nearly all are empty, so it is read in blocks rather than
@@ -468,7 +460,8 @@ class SocketSearch(KernelMemory):
         a listening hash's has a lock before its one head, at ``head``.
         """
         size = self._pointer_size
-        first, step = (0, 1) if head is None else (head // size, bucket_size // size)
+        words = bucket_size // size
+        first, step = (0, 1) if head is None else (head // size, words)
         block = 4096
         for start in range(0, bucket_count, block):
             count = min(block, bucket_count - start)
@@ -479,9 +472,9 @@ class SocketSearch(KernelMemory):
                 # (about as many, where a bucket can span pages: some of a
                 # listening hash's)
                 gaps["bucket(s)"] += missing // bucket_size
-            for node in self._words(data)[first::step]:
+            for index, node in enumerate(self._words(data)[first::step]):
                 if node and not node & 1:
-                    yield node
+                    yield start + index * step // words, node
 
     def _scan_physical(
         self, known_physical: Set[int], known_virtual: Iterable[int]
@@ -516,15 +509,16 @@ class SocketSearch(KernelMemory):
                 if base < 0 or base % self._pointer_size or base in tried:
                     continue
                 tried.add(base)
-                try:
-                    data = memory_layer.read(base, self._decoder.size, pad=True)
-                except exceptions.InvalidAddressException:
-                    continue
-                virtual = (
-                    None
-                    if direct_map_offset is None
-                    else self._norm(base + direct_map_offset)
-                )
+                # (zeros for what is not in the image, or past its end)
+                size = self._decoder.size
+                there = min(size, memory_layer.maximum_address + 1 - base)
+                data = memory_layer.read(base, there, pad=True).ljust(size, b"\0")
+                virtual = None
+                if direct_map_offset is not None:
+                    virtual = base + direct_map_offset
+                    # (32-bit: memory above what the direct map holds)
+                    if self._pointer_size == 4 and self._to_physical(virtual) != base:
+                        virtual = None
                 flow = self._decode(data, base, virtual, "scan")
                 if flow is None:
                     continue
@@ -557,6 +551,15 @@ class SocketSearch(KernelMemory):
             if physical is not None:
                 votes[self._norm(address) - physical] += 1
         return max(votes, key=votes.get) if votes else None
+
+    def _in_lost_chain(self, flow: Flow) -> bool:
+        """Whether a connection belongs in a chain of the established hash that
+        was broken off, so may be in the part not read."""
+        number = flow.values.get("hash")
+        return flow.state != TCP_LISTEN and any(
+            lost and (number is None or number & mask in lost)
+            for mask, lost in self._lost_chains
+        )
 
     def _add_hashed(self, flows: Dict[int, Flow]) -> None:
         """Adds the objects in the kernel's tables of connections and of
@@ -591,14 +594,15 @@ class SocketSearch(KernelMemory):
         for address, given in self._walk_request_queues(listeners, gaps):
             add(address, "synq", "request(s)", given)
         self._report_table_gaps(gaps)
-        if not gaps:  # (else it may be in a part not read)
+        chains = sum(len(lost) for _mask, lost in self._lost_chains)
+        if sum(gaps.values()) == chains:  # (else it may be in any part not read)
             for flow in flows.values():
-                flow.unhashed = flow.out_of_table
+                flow.unhashed = flow.out_of_table and not self._in_lost_chain(flow)
         if unread_requests:
             vollog.warning(
                 "%d connection request(s) waiting at listeners could not be read, "
-                "and are not shown (before 3.13 a request does not begin as a "
-                "socket does, and the plugin does not read one).",
+                "and are not shown. Kernels before 3.13 keep them in a form the "
+                "plugin does not read.",
                 unread_requests,
             )
 
@@ -607,12 +611,10 @@ class SocketSearch(KernelMemory):
     ) -> Optional[Tuple[int, int]]:
         """Physical bounds of the KFENCE pool; None where there is none (not
         built in, or off since start-up) or the direct map is not measured.
-        KFENCE hands out a sample of all allocations from its pool, each in
-        a page of its own (every second page, from the third), at its start
-        or its end: off the slab grid, but objects, not copies.  The pool is
-        one block of the direct map, whose offset the scan measures; its
-        pages are not translated, since KFENCE unmaps all but those of
-        objects in use.  How many objects it holds is a build setting: the
+        What KFENCE hands out lies off the slab grid, but is no copy
+        (docs/kernel-notes.md, 5.2a).  The pool is one block of the direct
+        map; its pages are not translated, since KFENCE unmaps all but those
+        of objects in use.  How many objects it holds is a build setting: the
         length of kfence_metadata where that is an array (up to 6.5), else
         the number of its records (_count_kfence_records)."""
         if direct_map_offset is None:
@@ -684,13 +686,10 @@ class SocketSearch(KernelMemory):
 
     def _cache(self, flow: Flow) -> Tuple[str, int]:
         """Which of the TCP caches an object came from: its kind, and the
-        address family of the descriptor that allocated it.  A socket that
-        IPV6_ADDRFORM turned to IPv4 stays in IPv6's cache, as does its
-        TIME_WAIT entry; their descriptor (sk_prot_creator, tw_prot) says
-        so.  A request comes from the cache of the operations that made it,
-        rsk_ops (IPv4's for an IPv4 request to an IPv6 listener, whose
-        family it takes; Multipath TCP's own): for a request the second
-        value is their address."""
+        address family of the descriptor that allocated it (sk_prot_creator,
+        tw_prot), not its own, which IPV6_ADDRFORM changes; for a request,
+        the address of the operations that made it (rsk_ops), IPv4's for an
+        IPv4 request to an IPv6 listener (docs/kernel-notes.md, 5.2a)."""
         if flow.kind == "request":
             return flow.kind, flow.values.get("rsk_ops")
         creator = flow.values.get("prot_creator" if flow.kind == "sock" else "prot")
@@ -704,19 +703,17 @@ class SocketSearch(KernelMemory):
         for flow in flows:
             by_cache[self._cache(flow)].append(flow)
         for cache in self._slab_rules:
-            same = by_cache.get(cache, [])
+            same = by_cache[cache]
             reached = [flow for flow in same if flow.reached]
-            off_grid = [
-                flow
-                for flow in reached
-                if self._placed(flow, flow.physical_offset) is False
-            ]
-            if len(off_grid) > max(1, len(reached) // 20):
+            off_grid = sum(
+                self._placed(flow, flow.physical_offset) is False for flow in reached
+            )
+            if off_grid > max(1, len(reached) // 20):
                 vollog.info(
                     "Slab layout rule for %s objects does not fit this kernel "
                     "(%d of %d live objects off the grid); not applied",
                     cache[0],
-                    len(off_grid),
+                    off_grid,
                     len(reached),
                 )
                 self._slab_rules[cache] = []
@@ -736,9 +733,6 @@ class SocketSearch(KernelMemory):
             for flow in flows
             if flow.reached
         }
-        # (copies of one socket name the same struct socket: read each once;
-        # 0 where it was released, None where it is not in the image)
-        holders: Dict[int, Optional[int]] = {}
         for flow in flows:
             socket_pointer = flow.values.get("socket")
             if flow.reached or flow.misplaced or not socket_pointer:
@@ -746,24 +740,20 @@ class SocketSearch(KernelMemory):
             if (socket_pointer, flow.kind, flow.connection_key) in named:
                 flow.misplaced = True
                 continue
-            if socket_pointer not in holders:
-                try:
-                    sk = int(self._kernel_object("socket", socket_pointer).sk)
-                    holder = self._to_physical(sk) if sk else 0
-                except READ_ERRORS:
-                    holder = None  # left to the other rules
-                holders[socket_pointer] = holder
-            holder = holders[socket_pointer]
-            if holder == 0 or (holder in reached and holder != flow.physical_offset):
-                flow.misplaced = True
+            try:
+                sk = int(self._kernel_object("socket", socket_pointer).sk)
+            except READ_ERRORS:
+                continue  # left to the other rules
+            # (one that names no sock was released)
+            flow.misplaced = not sk or self._to_physical(sk) in reached
 
     @staticmethod
     def _mark_duplicates(flows: List[Flow]) -> None:
         """Marks scanned objects that can only be copies of another object, for the
         few in a thousand that land on the allocator's grid by chance (fits_slab):
 
-        * one with the addresses and ports of a connection the established hash
-          holds, which holds every referenced one, and no two alike (listeners and
+        * one with the addresses, ports and interface (that it is bound to) of a
+          connection the established hash holds, which holds every referenced one, and no two alike (listeners and
           closed sockets can share theirs: see _mark_copies_of_held);
         * one that agrees with another scanned one in identity, counters and every
           time stamp."""
@@ -774,7 +764,7 @@ class SocketSearch(KernelMemory):
             return flow.kind != "sock" or flow.state not in unhashed
 
         live = {
-            (flow.kind, flow.connection_key)
+            (flow.kind, flow.connection_key, flow.values.get("bound_dev_if"))
             for flow in flows
             if flow.reached and hashed(flow)
         }
@@ -797,7 +787,8 @@ class SocketSearch(KernelMemory):
         for flow in flows:
             if flow.reached or flow.misplaced:
                 continue
-            identity = (flow.kind, flow.connection_key)
+            interface = flow.values.get("bound_dev_if")
+            identity = (flow.kind, flow.connection_key, interface)
             if flow.refcnt and hashed(flow) and identity in live:
                 flow.misplaced = True
                 continue
@@ -809,6 +800,5 @@ class SocketSearch(KernelMemory):
                 flow.refcnt,
                 tuple(flow.values.get(name) for name in content),
             )
-            if fingerprint in seen:
-                flow.misplaced = True
+            flow.misplaced = fingerprint in seen
             seen.add(fingerprint)

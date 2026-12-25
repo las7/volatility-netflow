@@ -31,7 +31,7 @@ This file is the plugin: it runs the steps, says what became of each object
 
 import collections
 import datetime
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from volatility3.framework import exceptions, interfaces, renderers
 from volatility3.framework.constants import architectures
@@ -66,7 +66,7 @@ from volatility3.plugins.linux.netflow_sockets import (
     UnsupportedKernel,
     accepted_start,
     make_readers,
-    sequence_gap,
+    queued,
     unsupported_reason,
     vollog,
 )
@@ -94,6 +94,24 @@ _STATUS_ORDER = [
 ]
 
 
+# The columns --brief shows.
+BRIEF = {
+    "Status",
+    "Owners",
+    "UID",
+    "Cgroup",
+    "Local Addr",
+    "Local Port",
+    "Remote Addr",
+    "Remote Port",
+    "Accepted",
+    "Bytes Acked",
+    "Bytes Received",
+    "Opened By",
+    "Opened Exact",
+    "Last Activity",
+}
+
 # Output columns that show a counter of a full socket as it is.
 _COUNTER_COLUMNS = (
     ("Bytes Sent", "bytes_sent"),
@@ -117,7 +135,7 @@ class NetFlow(
     """Per-connection TCP byte counters and last-activity times, attributed to processes."""
 
     _required_framework_version = REQUIRED_FRAMEWORK
-    _version = (4, 10, 0)
+    _version = (4, 11, 0)
 
     @classmethod
     def get_requirements(cls) -> List[interfaces.configuration.RequirementInterface]:
@@ -129,21 +147,28 @@ class NetFlow(
             ),
             requirements.ListRequirement(
                 name="pid",
-                description="Only show connections owned by these process IDs",
+                description="Show only connections held by these process IDs (no "
+                "closed ones, which no process holds)",
                 element_type=int,
                 optional=True,
             ),
             requirements.BooleanRequirement(
                 name="scan",
-                description="Also scan physical memory for freed socket objects "
-                "(closed connections)",
+                description="Also search all of memory for closed connections "
+                "(slower: about 1 s per GiB)",
+                optional=True,
+                default=None,  # (not said: see generate_timeline)
+            ),
+            requirements.BooleanRequirement(
+                name="all",
+                description="Also show listening sockets, sockets without a peer, "
+                "and stray copies of socket records",
                 optional=True,
                 default=False,
             ),
             requirements.BooleanRequirement(
-                name="all",
-                description="Also show listeners, sockets that never had a peer, "
-                "and copies of socket records found outside the socket caches",
+                name="brief",
+                description="Show only the columns to read first",
                 optional=True,
                 default=False,
             ),
@@ -262,7 +287,9 @@ class NetFlow(
         """
         names: List[str] = []
         cgroup_address = pointer
-        for _ in range(64):
+        seen: Set[int] = set()
+        while cgroup_address not in seen:
+            seen.add(cgroup_address)
             cgroup = self._kernel_object("cgroup", cgroup_address)
             if self._norm(int(cgroup.self.cgroup)) != cgroup_address:
                 return None
@@ -347,15 +374,15 @@ class NetFlow(
             warn_of_processes_off_the_list(self.off_the_list)
             if not self._process_list_whole:
                 vollog.warning(
-                    "Some processes could not be read from the image (the kernel's "
-                    "list of processes is broken, or a process's record is not all "
-                    "there). They are missing, and connections they hold are shown "
-                    "without them as owner, and so with a wrong status (UNOWNED, "
-                    "KERNEL, ORPHAN, PENDING, or with --scan UNLINKED)."
+                    "Some processes could not be read from the image. Connections "
+                    "they hold are shown without them as owner, so a status of "
+                    "UNOWNED, KERNEL, ORPHAN, PENDING or (with --scan) UNLINKED may "
+                    "be wrong. linux.psscan may find the processes."
                 )
         self._add_hashed_and_credit(flows)  # (live sockets only: before the scan)
         self._read_ipv6_accept(flows.values())
         self._read_bind_buckets(flows.values())
+        self._read_struct_sockets(flows.values())
         if self.config.get("scan"):
             self._decoder.check_tables(flow.values for flow in flows.values())
             known_virtual = [
@@ -388,17 +415,9 @@ class NetFlow(
         """Reads into each live socket made by accepting whether connect chose
         its port (``port_by_connect``): connect makes the bucket of a port it
         chooses with fastreuse -1, where a socket made by accepting shares its
-        listener's, whose fastreuse binding set to 0 or 1 (see
-        Flow.disconnected_since_accept).  A listener bound to a port in a bucket
-        connect made leaves it at -1 (where both set SO_REUSEADDR): a bucket a
-        listener holds is no sign.  Left out where the bucket is not in the
-        image."""
-        flows = list(flows)
-        listening = {
-            self._norm(flow.values["bind_bucket"])
-            for flow in flows
-            if flow.values.get("bind_bucket") and flow.state == TCP_LISTEN
-        }
+        listener's, whose fastreuse listening set to 0 (see
+        Flow.disconnected_since_accept).  Left out where the bucket is not in
+        the image."""
         wanted = [
             flow
             for flow in flows
@@ -417,37 +436,62 @@ class NetFlow(
             bucket = self._norm(flow.values["bind_bucket"])
             if bucket not in chosen:
                 record = self._record(reader, bucket)
-                chosen[bucket] = (
-                    None
-                    if record is None
-                    else record["fastreuse"] == -1 and bucket not in listening
-                )
+                chosen[bucket] = None if record is None else record["fastreuse"] == -1
             flow.values["port_by_connect"] = chosen[bucket]
 
+    def _read_struct_sockets(self, flows: Iterable[Flow]) -> None:
+        """What a socket itself does not keep on older kernels, read from its
+        struct socket and the inode in one allocation with it.  Before 4.10 its
+        user is its inode's, as ss shows it.  Before 4.11 one the kernel made
+        for its own use is told by having no file: a program's has one until it
+        is closed.  (A connection not yet accepted, or closed by its program,
+        has no struct socket; one that does not lead back is no longer its.)"""
+        no_uid = not self._tcp.has("uid")
+        no_mark = "kern_sock" not in self._socket_bits
+        if not (no_uid or no_mark) or not self._vmlinux.has_type("socket_alloc"):
+            return
+        reader = self._struct_reader(
+            "socket_alloc",
+            {
+                "sock": ("socket.sk", "u"),
+                "file": ("socket.file", "u"),
+                "uid": ("vfs_inode.i_uid", "u"),
+            },
+        )
+        for flow in flows:
+            if flow.kind != "sock" or not flow.values.get("socket"):
+                continue
+            record = self._record(reader, flow.values["socket"])
+            if record is None or self._norm(record["sock"]) != flow.virtual_offset:
+                continue
+            if no_uid:
+                flow.uid = record["uid"]
+            if no_mark:
+                flow.values["kern_sock"] = record["file"] == 0
+
     def _report_found(self, flows: List[Flow]) -> None:
+        said = []
         partial = sum(1 for flow in flows if flow.values.get("partial"))
         if partial:
-            vollog.warning(
-                "%d socket object(s) were partly overwritten: a page holding part of "
-                "each had been reused, or is not in the image. The values from that "
-                "part are shown as not available.",
-                partial,
+            said.append(
+                f"{partial} socket object(s) were partly overwritten or are not all "
+                "in the image, and show N/A for what was lost"
             )
         if self._decoder.left_out:
-            vollog.warning(
-                "%d more socket object(s) found by the scan were left out: the part "
-                "of each holding its addresses or ports had been reused, is not in "
-                "the image, or holds nothing that could be checked.",
-                self._decoder.left_out,
+            said.append(
+                f"{self._decoder.left_out} are left out, as their addresses or ports "
+                "were lost or cannot be checked"
             )
         if self._damaged:
+            said.append(
+                f"{self._damaged} are left out, as their counters contradict each "
+                "other (damaged, or a connection of more than 2^32 segments, about "
+                "6 TB)"
+            )
+        if said:
             vollog.warning(
-                "%d more socket object(s) found by the scan were left out for "
-                "counters that cannot belong together: partly overwritten, or "
-                "pieced together from unrelated pages; or a connection that "
-                "sent or received more than 2^32 segments (about 6 TB), whose "
-                "32-bit segment count started again from zero.",
-                self._damaged,
+                "Some sockets found by --scan cannot be shown in full, or at all: %s.",
+                "; ".join(said),
             )
         copies = sum(1 for flow in flows if flow.misplaced)
         if copies:
@@ -522,8 +566,8 @@ class NetFlow(
         if flow.owners:
             return STATUS_OPEN
         if flow.values.get("socket"):
-            # (where the bit cannot be read, or before 4.11, one the kernel
-            # made is UNOWNED: held by no process, as it is)
+            # (where the bit cannot be read, one the kernel made is UNOWNED:
+            # held by no process, as it is)
             return STATUS_KERNEL if flow.values.get("kern_sock") else STATUS_UNOWNED
         dead = (flow.values.get("flags") or 0) >> SOCK_DEAD_BIT & 1
         return STATUS_ORPHAN if dead else STATUS_PENDING
@@ -550,12 +594,11 @@ class NetFlow(
         if hidden:
             vollog.warning(
                 "%d socket(s) that processes hold are missing from the kernel's "
-                "table of connections or of listeners, where their state puts "
-                "them: %s. ss, netstat and /proc/net/tcp list sockets from those "
-                "tables, so do not show them, as when a rootkit hides a connection "
-                "or a listening port. They are shown as UNLINKED. (An image taken "
-                "while the machine ran can also catch a socket as it enters or "
-                "leaves its table.)",
+                "table of connections or of listeners: %s. They are shown as "
+                "UNLINKED; ss and netstat do not list them. A rootkit can hide a "
+                "socket so, but an image copied from a running machine can also "
+                "catch one entering or leaving its table. Owners names the "
+                "processes to check.",
                 len(hidden),
                 examples(hidden, lambda flow: f"{flow.ends('>')} ({flow.state_name})"),
             )
@@ -564,23 +607,27 @@ class NetFlow(
         """The columns only a full socket has values for."""
         values = flow.values
         times = self._socket_times(flow)
+        established = times.established_by
         opened, opened_exact = self._opened(flow, times)
         columns = {name: values.get(alias) for name, alias in _COUNTER_COLUMNS}
+        if flow.disconnected and flow.has_peer:
+            # an abortive close wipes the counters: a 0 left there is no count
+            columns = {name: count or None for name, count in columns.items()}
         columns.update(
             {
                 "Last Data Sent": times.last_sent,
                 "Last Data Received": times.last_received,
                 "Last Ack Received": times.last_ack,
                 "Last Activity": times.last_activity,
-                "Established By": times.established_by,
-                "Established Exact": times.established_exact,
+                "Established By": established,
+                "Established Exact": times.established_exact if established else None,
                 "Opened By": opened,
-                "Opened Exact": opened_exact,
+                "Opened Exact": opened_exact if opened else None,
                 "RTT ms": self._rtt_ms(values),
                 "Unacked Bytes": flow.unacked,
                 # as ss shows it (Recv-Q): the other side's FIN counts one until
                 # the program reads the end of the stream, as in bytes_received
-                "Unread Bytes": sequence_gap(values, "rcv_nxt", "copied_seq"),
+                "Unread Bytes": queued(values, "rcv_nxt", "copied_seq"),
             }
         )
         if flow.state != TCP_LISTEN and flow.remote_port:
@@ -598,7 +645,7 @@ class NetFlow(
             "NetNS": flow.netns,
             "Owners": owners or None,
             "UID": flow.uid,
-            "Cgroup": flow.cgroup or None,
+            "Cgroup": flow.cgroup,
             "Family": "IPv6" if flow.family == AF_INET6 else "IPv4",
             "Local Addr": flow.local_addr,
             "Local Port": flow.local_port,
@@ -606,8 +653,6 @@ class NetFlow(
             "Remote Port": flow.remote_port,
             "State": flow.state_name,
             "Last Activity": flow.event_time,
-            "Established Exact": False,
-            "Opened Exact": False,
             "Found By": ",".join(sorted(flow.found_by)),
             "Sock Offset": (
                 format_hints.Hex(flow.virtual_offset) if flow.virtual_offset else None
@@ -617,7 +662,7 @@ class NetFlow(
             columns.update(self._socket_columns(flow))
         return columns
 
-    def _row(self, flow: Flow) -> Tuple:
+    def _row(self, flow: Flow, shown: List[Tuple[str, type]]) -> Tuple:
         columns = self._columns(flow)
 
         def cell(name: str) -> object:
@@ -626,7 +671,7 @@ class NetFlow(
             value = columns[name]
             return renderers.NotAvailableValue() if value is None else value
 
-        return tuple(cell(name) for name, _type in self.COLUMNS)
+        return tuple(cell(name) for name, _type in shown)
 
     COLUMNS = [
         ("Status", str),
@@ -675,9 +720,9 @@ class NetFlow(
         flows.sort(key=lambda flow: (_STATUS_ORDER.index(flow.status), -volume(flow)))
         return flows
 
-    def _generator(self):
+    def _generator(self, shown: List[Tuple[str, type]]):
         for flow in self._sorted_flows():
-            yield (0, self._row(flow))
+            yield (0, self._row(flow, shown))
 
     def generate_timeline(self):
         """Dated events for ``timeliner``: one item per connection object.
@@ -689,7 +734,12 @@ class NetFlow(
         moved in either direction (where both directions' times are known, or
         unset), Changed the last activity of any kind (for a closed
         connection, its end).
+
+        Closed connections are looked for too, as timeliner cannot be given
+        --scan, unless the configuration says not to.
         """
+        if self.config.get("scan") is None:
+            self.config["scan"] = True
         event = timeliner.TimeLinerType
         period = f"{IsnClock.PERIOD_NS / NS_PER_S:.3f}s"
         for flow in self._sorted_flows():
@@ -739,4 +789,6 @@ class NetFlow(
                     yield (description, event_type, value)
 
     def run(self):
-        return renderers.TreeGrid(self.COLUMNS, self._generator())
+        brief = self.config.get("brief")
+        shown = [column for column in self.COLUMNS if not brief or column[0] in BRIEF]
+        return renderers.TreeGrid(shown, self._generator(shown))

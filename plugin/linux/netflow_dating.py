@@ -96,58 +96,51 @@ class Dating(KernelMemory):
     _deferring: FrozenSet[Tuple[int, int]] = frozenset()
 
     def _warn_if_ticks_wrapped(self) -> None:
-        """On a machine up for longer than 32-bit tick stamps can count, such
-        a stamp older than that reads as more recent than it is, and nothing
-        can tell: before 4.13 a connection is timed only by them; from 4.13
-        its 64-bit last-activity stamp bounds them, and one older than that
-        by more than a wrap (data that stopped going one way while the
-        connection stayed active) is not told apart; a 32-bit kernel (as
-        3.10 to 4.0, in tw_ttd) keeps a time-wait entry's timer deadline in
-        32 bits; and before 4.13 a stamp set while the copy went on beyond
-        the clock's slack reads as one a wrap older."""
+        """Says which times may be read as more recent than they are, once
+        the machine has been up for about as long as 32 bits can count ticks
+        (docs/kernel-notes.md, 4.3 and 4.6)."""
         clock = self._clock
         if not clock.ticks_known:
             return
-        up_ticks = clock.up_ticks
-        # A stamp alone is read as its latest reading up to the clock's slack
-        # after the capture, a narrow deadline up to a timer's length further:
-        # a reading one wrap earlier is possible that much before a full wrap.
-        ahead = clock.future_slack_s * clock.hz
+
+        def may_wrap(ahead_s: int) -> bool:
+            """Whether a count taken as its latest reading up to ``ahead_s``
+            after the capture can also stand for one a wrap earlier."""
+            return clock.up_ticks + ahead_s * clock.hz > 1 << 32
+
+        slack_s = clock.future_slack_s
         timed_by = []
-        if self._ticks_only and up_ticks + ahead > 1 << 32:
-            timed_by.append("connections idle for about that long (before 4.13)")
-        if not self._ticks_only and up_ticks > 1 << 32:
+        if self._ticks_only and may_wrap(slack_s):
+            timed_by.append("connections idle for about that long")
+        if not self._ticks_only and may_wrap(0):
             timed_by.append(
                 "data sent or received longer than that before a connection's "
                 "last activity"
             )
-        if (self._tw.size_of("timer") or 8) < 8 and (
-            up_ticks + ahead + TW_TIMER_LONGEST_SECONDS * clock.hz > 1 << 32
-        ):
+        narrow_timer = (self._tw.size_of("timer") or 8) < 8
+        if narrow_timer and may_wrap(slack_s + TW_TIMER_LONGEST_SECONDS):
             timed_by.append("time-wait entries freed about that long ago")
-        # Before 4.13 a stamp further ahead than the slack counts towards the
-        # copy's length only where its reading a wrap earlier precedes
-        # start-up (KernelClock.observe_capture_span); else it is read so.
-        span = clock.MAX_CAPTURE_SPAN_TICK_ONLY_SECONDS
         said = []
         if timed_by:
             said.append(
                 f"the times of {' and of '.join(timed_by)} may be shown too recent, "
-                "by whole multiples of that where read from a single tick count"
+                "mostly by whole multiples of that"
             )
-        if self._ticks_only and up_ticks + span * clock.hz > 1 << 32:
+        # Before 4.13 a stamp further ahead than the slack counts towards the
+        # copy's length only where its reading a wrap earlier precedes
+        # start-up (KernelClock.observe_capture_span); else it is read so.
+        if self._ticks_only and may_wrap(clock.MAX_CAPTURE_SPAN_TICK_ONLY_SECONDS):
             said.append(
-                "the times of connections active while the image was still being "
-                f"copied, more than {clock.future_slack_s:.0f} s after the kernel's "
-                "clock was read, are shown that much too early, and so are their "
-                "opening times: how long the copy went on cannot be measured"
+                "connections active while the image was still being copied, more "
+                f"than {slack_s:.0f} s after the kernel's clock was read, are dated "
+                "that much too early, and so are their openings"
             )
         if said:
             vollog.warning(
                 "The machine had been up for %.1f days, about as long as the "
                 "kernel's 32-bit tick stamps can count or longer (%.1f days at %d "
                 "ticks a second): %s.",
-                up_ticks / clock.hz / 86400,
+                clock.up_ticks / clock.hz / 86400,
                 (1 << 32) / clock.hz / 86400,
                 clock.hz,
                 "; and ".join(said),
@@ -248,22 +241,18 @@ class Dating(KernelMemory):
         if clock.capture_span_ns >= 10 * NS_PER_S:
             vollog.warning(
                 "Copying this image went on for at least %.0f s after the kernel's "
-                "clock was read: the newest connection activity is that much later. "
-                "Each connection is shown as it was when its own memory was copied, "
-                "so rows are not all from the same moment.",
+                "clock was read. Rows are not all from the same moment: each "
+                "connection is shown as it was when its own memory was copied.",
                 clock.capture_span_ns / NS_PER_S,
             )
         if clock.ticks_known and not clock.ticks_checked:
             vollog.warning(
                 "Nothing in this image ties the kernel's tick counter to its "
-                "clock: no CPU's record shows it idle, and the connections do not "
-                "settle it (they can from 4.20). If the image was copied from a "
-                "running machine, the two may have been copied at different "
-                "moments (up to 0.5 s apart measured), and every time read from a "
-                "tick stamp, and on 4.13 to 4.19 from TCP's clock, which is "
-                "measured against them, is off by that; none is called exact, "
-                "and an opening found from one can be a whole period (%.2f s) "
-                "off.",
+                "clock, so no time read from a tick stamp is called exact. Unless "
+                "the machine was paused while it was copied, those times (and on "
+                "4.13 to 4.19 Last Activity) may all be off by one amount, up to "
+                "0.5 s measured, and an Opened By found from one by a whole period "
+                "(%.2f s).",
                 IsnClock.PERIOD_NS / NS_PER_S,
             )
         if (
@@ -272,21 +261,17 @@ class Dating(KernelMemory):
             and not clock.tcp_clock_settled
         ):
             vollog.warning(
-                "Which clock TCP's microsecond stamps count in is not known: on "
-                "4.13 to 4.19 it is the scheduler clock, which drifts from the "
-                "steady clock, and too few connections agree to measure it (or "
-                "the tick count is missing). Times read from it (Last Activity, "
-                "when a request was answered, how long the copy ran on) are taken "
-                "as the steady clock's, off by that drift, and none is called "
-                "exact."
+                "Which clock TCP's microsecond stamps count in is not known: too "
+                "few connections agree to tell, or the tick count is missing. Last "
+                "Activity, and when a request was answered, may be off, by "
+                "milliseconds soon after start-up and by more the longer the "
+                "machine had been up. None is called exact."
             )
         if clock.tcp_offset_ns is None and clock.wall_ns is not None:
             vollog.warning(
                 "The kernel's offset between its steady clock and the wall clock "
-                "(offs_real) could not be read from the image, nor worked out from "
-                "the connections: the times read from TCP's microsecond clock (Last "
-                "Activity on 4.13 and later, and when a request was answered) are "
-                "shown as N/A."
+                "(offs_real) could not be read from the image. Last Activity (on "
+                "4.13 and later), and when a request was answered, are shown as N/A."
             )
         now = ns_datetime(clock.wall_ns)  # (of the last tick before the capture)
         vollog.info(
@@ -332,8 +317,7 @@ class Dating(KernelMemory):
             return
         vollog.warning(
             "The symbol table gives no place to the bits of the kernel's TCP "
-            "socket (%s), as dwarf2json 0.7.0 writes some kernels' bit fields: "
-            "%s.",
+            "socket (%s), as seen in tables made by dwarf2json 0.7.0: %s.",
             ", ".join(sorted(unplaced)),
             "; ".join(
                 UNPLACED_BIT_EFFECTS.get(alias, alias + " is taken as absent")
@@ -498,10 +482,10 @@ class Dating(KernelMemory):
         if disconnected:
             vollog.warning(
                 "%d connection(s) are held by sockets made by accepting a connection "
-                "and disconnected since (connect with AF_UNSPEC), or whose listener "
-                "was before it listened: %s. A program can so connect a socket it "
-                "accepted to anywhere, and the socket keeps the marks of accepting. "
-                "Whether this machine accepted these connections is not given.",
+                "and disconnected since, or whose listener was before it listened: "
+                "%s. They look accepted but may be outbound, as a program can "
+                "connect such a socket to anywhere: Accepted, Peer TTL and Opened By "
+                "are N/A.",
                 len(disconnected),
                 examples(disconnected, lambda flow: flow.ends(">")),
             )
@@ -510,12 +494,11 @@ class Dating(KernelMemory):
         rebuilt = [flow for flow in flows if flow.rebuilt]
         if rebuilt:
             vollog.warning(
-                "%d connection(s) were rebuilt with TCP_REPAIR: %s. Checkpoint/restore "
-                "tools (CRIU) move a connection so, and a program run as root can so "
-                "start a connection's counters again without its far side noticing. "
-                "Their byte and segment counts begin at the rebuild, and their "
-                "handshake is the rebuild's: each connection is older, and may have "
-                "carried more. No opening time is given for them.",
+                "%d connection(s) were rebuilt with TCP_REPAIR: %s. Their byte and "
+                "segment counts and their handshake date from the rebuild: each "
+                "connection is older, and may have carried more. No opening time is "
+                "given for them. Checkpoint/restore tools (CRIU) move a connection "
+                "so, and a program run as root can so reset its counters.",
                 len(rebuilt),
                 examples(rebuilt, lambda flow: flow.ends(">")),
             )
@@ -541,32 +524,34 @@ class Dating(KernelMemory):
         its per-CPU copies.  None where it cannot be read whole, and for a
         namespace not on the kernel's list (a freed socket's may be gone,
         its memory reused)."""
-        if net_pointer in self._cookie_counts:
-            return self._cookie_counts[net_pointer]
-        count: Optional[int] = None
+        if net_pointer not in self._cookie_counts:
+            self._cookie_counts[net_pointer] = self._count_cookies(net_pointer)
+        return self._cookie_counts[net_pointer]
+
+    def _count_cookies(self, net_pointer: int) -> Optional[int]:
+        """The count _cookies_received gives, read from the image."""
         bases = self._clock.per_cpu_bases
-        if bases and None not in bases and net_pointer in self._netns_by_pointer:
-            try:
-                net = self._kernel_object("net", net_pointer)
-                stats = net.mib.net_statistics
-                # (an array of per-CPU copies in older kernels: 3.10's has one)
-                copies = stats if isinstance(stats, objects.Array) else [stats]
-                pointers = [int(copy) for copy in copies]
-            except READ_ERRORS:
-                pointers = []
-            # struct linux_mib is its array of unsigned longs, one per counter
-            size = self._pointer_size
-            at = LINUX_MIB_SYNCOOKIESRECV * size
-            mask = (1 << (8 * size)) - 1
-            words = [
-                self._word_at((pointer + base + at) & mask)
-                for pointer in pointers
-                for base in bases
-            ]
-            if pointers and all(pointers) and None not in words:
-                count = sum(words)
-        self._cookie_counts[net_pointer] = count
-        return count
+        if not bases or None in bases or net_pointer not in self._netns_by_pointer:
+            return None
+        try:
+            stats = self._kernel_object("net", net_pointer).mib.net_statistics
+            # (an array of per-CPU copies in older kernels: 3.10's has one)
+            copies = stats if isinstance(stats, objects.Array) else [stats]
+            pointers = [int(copy) for copy in copies]
+        except READ_ERRORS:
+            return None
+        if not pointers or not all(pointers):
+            return None
+        # struct linux_mib is its array of unsigned longs, one per counter
+        size = self._pointer_size
+        at = LINUX_MIB_SYNCOOKIESRECV * size
+        mask = (1 << (8 * size)) - 1
+        words = [
+            self._word_at((pointer + base + at) & mask)
+            for pointer in pointers
+            for base in bases
+        ]
+        return None if None in words else sum(words)
 
     def _note_syn_cookies(self, flows: List[Flow]) -> None:
         """Marks the sockets that were accepted from a SYN cookie (see SynCookies)
@@ -612,7 +597,7 @@ class Dating(KernelMemory):
             return None
         clock = self._clock
         times = self._socket_times(flow)
-        anchored = bool(times.established_exact and times.established_by)
+        anchored = times.established_exact
         if not anchored and (flow.net_ptr, flow.local_port) not in listening:
             return None
         bound = times.established_by or times.last_activity
@@ -647,12 +632,11 @@ class Dating(KernelMemory):
         found.sort(key=lambda flow: (flow.syn_cookie[0] or EPOCH, flow.local_port))
         ports = collections.Counter(flow.local_port for flow in found)
         vollog.warning(
-            "%d connection(s) were accepted from a SYN cookie: when the first "
-            "packet of each arrived, the listener's queue of half-open "
-            "connections was full (many requests at once, or a queue of length "
-            "zero), or this system uses cookies always. The sequence number of "
-            "such a connection holds the minute of that packet and no finer "
-            "time, so no opening time is given for it. By local port: %s. %s%s",
+            "%d connection(s) were accepted from a SYN cookie: the listener's queue "
+            "of half-open connections was full when each arrived (many requests at "
+            "once, or a queue of length zero), or this system uses cookies always. "
+            "No opening time is given for them, as a cookie holds only the minute. "
+            "By local port: %s. %s%s",
             len(found),
             ", ".join(f"{port} ({count})" for port, count in sorted(ports.items())),
             examples(
@@ -662,9 +646,8 @@ class Dating(KernelMemory):
             ),
             (
                 f" For {len(chances)} of them the time of the handshake is not "
-                "known and only the minute was matched, which an ordinary "
-                "connection does by accident with a chance of at most 1 in "
-                f"{1 / max(chances):,.0f} each."
+                "known to confirm it: an ordinary connection passes for one with a "
+                f"chance of at most 1 in {1 / max(chances):,.0f} each."
                 if chances
                 else ""
             ),
@@ -704,11 +687,9 @@ class Dating(KernelMemory):
         if suspended >= NS_PER_S:
             vollog.warning(
                 "This machine has been suspended for %.0f s in total since it "
-                "started. The kernel's counters stand still during suspension, "
-                "so whatever happened before a suspension is dated later than it "
-                "happened, by the time spent suspended since then (at most "
-                "%.0f s). Times after the last resume are not affected.",
-                suspended / NS_PER_S,
+                "started. Whatever happened before a suspension is dated later than "
+                "it happened, by at most that much. Times after the last resume are "
+                "not affected.",
                 suspended / NS_PER_S,
             )
         if self._isn is None:
@@ -748,25 +729,17 @@ class Dating(KernelMemory):
         if counted is None:
             return ""
         return (
-            f" The kernel has counted {counted} settings of its clock since it "
-            "started; start-up alone makes several (each change of clock "
-            "source counts), and so does each resume from suspension."
+            f" The kernel counts {counted} settings of its clock since it started "
+            "(start-up alone makes several, and each resume from suspension more)."
         )
 
     def _report_clock_change(
         self, best: List[Reading], agreeing: List[Reading]
     ) -> None:
         """Says when and by how much the clock was set, if it was, for a
-        group of sockets opened before (see _note_clock_changes).
-
-        Each record lies up to twice the stamp margin before its limit, so
-        a change D before a handshake that took t gives D + t, to within
-        that, for the gap.  So D lies between the largest gap less its
-        handshake's length and the smallest gap; each socket was opened
-        before the change and at most its handshake's length before its
-        record; and a socket that agrees was opened after the change unless
-        its gap could also be the change plus its own handshake.
-        """
+        group of sockets opened before (see _note_clock_changes).  ``least``
+        and ``most`` bound the change, ``after`` and the first of ``later``
+        its moment (docs/kernel-notes.md, 4.9)."""
         period, window = IsnClock.PERIOD_NS, self.CLOCK_CHANGE_WINDOW_NS
         margin = 2 * self._clock.stamp_margin_ns
         suspended = self._clock.suspended_ns or 0
@@ -788,19 +761,13 @@ class Dating(KernelMemory):
         )
         vollog.warning(
             "The opening times of %d connection(s) lie the same amount too "
-            "long before their handshakes or first packets. Most likely the "
-            "wall clock was set after they were opened: it has since been "
-            "moved forward by "
-            "between %.3f and %.3f s, or back by between %.3f and %.3f s, or "
-            "either plus a multiple of %.3f s.%s The change came after %s%s. "
-            "(Otherwise their sequence numbers continue those of earlier "
-            "connections on the same address pairs: ports reused at a steady "
-            "pace, each within a minute of a connection this side closed; or, "
-            "for attempts still waiting, their first packets were held up after "
-            "the numbers were chosen, as when the machine is short of memory.)%s "
-            "No opening time is given for these connections, and the other "
-            "times of anything that old are in terms of the present setting, "
-            "not of the clock as it read then.",
+            "long before their handshakes or first packets. No opening time is "
+            "given for them. Most likely the wall clock was set after they were "
+            "opened: moved forward by between %.3f and %.3f s, or back by between "
+            "%.3f and %.3f s, or either plus a multiple of %.3f s.%s The change "
+            "came after %s%s. Other times from before it are by the clock as now "
+            "set: allow for that when matching them to logs. (Ports reused at a "
+            "steady pace, or first packets held up, can look the same.)%s",
             len(best),
             least / NS_PER_S,
             most / NS_PER_S,
@@ -808,7 +775,7 @@ class Dating(KernelMemory):
             (period - least) / NS_PER_S,
             period / NS_PER_S,
             cause,
-            ns_datetime(after).isoformat(),
+            (ns_datetime(after) or EPOCH).isoformat(),
             f" and before {ns_datetime(min(later)).isoformat()}" if later else "",
             self._clock_settings_note(),
         )
@@ -817,13 +784,12 @@ class Dating(KernelMemory):
         margin = self._clock.stamp_margin_ns
         vollog.warning(
             "The opening time of %d connection(s) contradicts the time of "
-            "its handshake or first packet: %s. Either the wall clock was set "
-            "after they were opened (forward by up to that much, or back by at least "
-            "%.3f s less that much), or their sequence numbers were not taken "
-            "from the clock (a reused address pair, a restored connection), or, "
-            "for an attempt still waiting, its first packet was held up after the "
-            "number was chosen (as when the machine is short of memory).%s "
-            "No opening time is given for them.",
+            "its handshake or first packet: %s. No opening time is given for "
+            "them. Either the wall clock was set after they were opened (forward "
+            "by up to that much, or back by at least %.3f s less that much), or "
+            "their sequence numbers were not taken from the clock (a reused "
+            "address pair, a restored connection), or a first packet was held "
+            "up.%s",
             len(off),
             examples(
                 off,
