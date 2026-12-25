@@ -5,6 +5,7 @@
 **How much data each TCP connection moved, when, and for which process,<br>
 recovered from a Linux memory image.**
 
+[![CI](https://github.com/las7/volatility-netflow/actions/workflows/ci.yml/badge.svg)](https://github.com/las7/volatility-netflow/actions/workflows/ci.yml)
 [![License: VSL 1.0](https://img.shields.io/badge/license-VSL%201.0-blue.svg)](LICENSE)
 [![Volatility 3](https://img.shields.io/badge/Volatility%203-%E2%89%A5%202.11-informational.svg)](https://github.com/volatilityfoundation/volatility3)
 
@@ -57,7 +58,8 @@ Rocky Linux kernels
 
 ## Example
 
-The connections in the image above, laid out in time:
+The connections in the image above, laid out in time. To try the plugins on it,
+[download the image](https://github.com/las7/volatility-netflow/releases/tag/v4.11.0).
 
 <img src="docs/timeline.svg" alt="Timeline of the staged intrusion: a control link held by the fake rsyslogd from 22:07:53, a first upload that ended at 22:08:44, a second upload by rsync that started then and was still sending at capture, and three short harmless health checks" width="100%">
 

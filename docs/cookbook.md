@@ -2,8 +2,9 @@
 
 Eight questions to ask a Linux memory image, and commands that answer them.
 Every output below is real. It comes from memory images of test machines on
-which scripts played the intruder. The [reference](reference.md) explains
-every column, status and warning.
+which scripts played the intruder. The image behind recipes 1, 2, 6 and 8 is on
+the [release page](https://github.com/las7/volatility-netflow/releases/tag/v4.11.0).
+The [reference](reference.md) explains every column, status and warning.
 
 1. [How much data left this machine, where to, and which program sent it?](#1-how-much-data-left-this-machine-where-to-and-which-program-sent-it)
 2. [What was connected before I got here?](#2-what-was-connected-before-i-got-here)

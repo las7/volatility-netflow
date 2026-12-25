@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 [semantic versioning](https://semver.org/) for the interface other plugins
 use.
 
-## [Unreleased]
+## [4.11.0] - 2026-12-25
 
 First public release: `linux.netflow` 4.11.0 and `linux.procio` 1.2.0.
 
